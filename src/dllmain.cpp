@@ -9,11 +9,13 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi.h>
+#include <dxgi1_4.h>
 #include <iphlpapi.h>
 #include <icmpapi.h>
 #include <cfloat>
 #include <cmath>
 #include <deque>
+#include <vector>
 #include <string>
 #include <atomic>
 #include <chrono>
@@ -22,6 +24,8 @@
 #include "MinHook.h"
 #include "imgui.h"
 #include "imgui_impl_dx11.h"
+
+#define KURO_VERSION "5.4"
 
 // Host used for the ping number. Change it and rebuild if you play elsewhere.
 static const char* PING_HOST = "play.cubecraft.net";
@@ -40,11 +44,27 @@ static Clock::time_point g_last;
 static std::deque<Clock::time_point> g_frames, g_lmb, g_rmb;
 static bool g_lDown = false, g_rDown = false;
 
+// Folder shared with the Kuro Launcher (so config can be exported/imported). Falls back to the temp folder.
+static std::string ConfigDir() {
+    static std::string d;
+    if (!d.empty()) return d;
+    char p[MAX_PATH];
+    DWORD n = ExpandEnvironmentStringsA("%PUBLIC%\\KuroClient\\", p, MAX_PATH);
+    if (n > 0 && n <= MAX_PATH) {
+        CreateDirectoryA(std::string(p).substr(0, strlen(p) - 1).c_str(), nullptr);
+        std::string probe = std::string(p) + "kuro_probe.tmp";
+        FILE* f = fopen(probe.c_str(), "w");
+        if (f) { fclose(f); DeleteFileA(probe.c_str()); d = p; return d; }
+    }
+    char t[MAX_PATH];
+    if (GetTempPathA(MAX_PATH, t)) d = t; else d = "";
+    return d;
+}
+
 static void LogLine(const char* s) {
-    char path[MAX_PATH];
-    if (!GetTempPathA(MAX_PATH, path)) return;
-    strcat(path, "hud_log.txt");
-    FILE* f = fopen(path, "a");
+    std::string path = ConfigDir() + "hud_log.txt";
+    if (path.size() < 12) return;
+    FILE* f = fopen(path.c_str(), "a");
     if (f) { fprintf(f, "%s\n", s); fclose(f); }
 }
 
@@ -95,7 +115,7 @@ static const char* MOD_DESC[NMOD] = {"Shows frames per second", "Clicks per seco
 static const int MAXCMD = 8;
 
 struct Mod {
-    bool en = true;
+    bool en = false;
     int key = 0;                                // keybind (toggle for HUD modules, action key for others)
     bool showStatus = true;                     // Sprint: show the status box
     float scale = 1.0f, alpha = 0.75f, rounding = 8.0f, border = 2.0f;
@@ -128,7 +148,7 @@ struct Settings {
     }
 };
 static Settings S;
-static bool g_menu = false;
+static std::atomic<bool> g_menu{false};
 static int g_page = -1;          // -1 = module grid, else module index
 static bool g_posDirty = false;  // force HUD positions to be re-applied
 static HWND g_hwnd = nullptr;
@@ -137,6 +157,13 @@ static bool g_cur[256] = {}, g_prev[256] = {};
 static unsigned g_capId = 0;     // id of the keybind button waiting for a key (0 = none)
 static std::atomic<bool> g_sending{false};
 static bool g_sprintOn = false;
+static std::atomic<bool> g_zoomHold{false};   // zoom key is held right now
+static std::atomic<int> g_wheel{0};           // mouse wheel units collected while zooming
+static std::atomic<bool> g_rawWheelSeen{false};
+static std::atomic<bool> g_llOk{false};
+static float g_zoomCur = 1.0f;                // smoothed zoom level actually drawn
+static ID3D11PixelShader* g_zoomPS = nullptr;
+static bool g_zoomShaderTried = false;
 
 static const char* THEME_NAME[5] = {"Ice Purple", "Frost", "Violet", "Rose", "Custom"};
 static const float THEME_RGB[4][3] = {
@@ -144,13 +171,12 @@ static const float THEME_RGB[4][3] = {
 static const float* Accent() { return S.theme >= 0 && S.theme < 4 ? THEME_RGB[S.theme] : S.custom; }
 
 static std::string SettingsPath() {
-    char p[MAX_PATH];
-    if (!GetTempPathA(MAX_PATH, p)) return "";
-    return std::string(p) + "kuro_settings.txt";
+    return ConfigDir() + "kuro_settings.txt";
 }
 static void SaveSettings() {
     std::string p = SettingsPath(); if (p.empty()) return;
     FILE* f = fopen(p.c_str(), "w"); if (!f) return;
+    fprintf(f, "fmt 2\n");
     fprintf(f, "theme %d %f %f %f\n", S.theme, S.custom[0], S.custom[1], S.custom[2]);
     fprintf(f, "gen %d %d %d %d %d %d %d %f\n", S.menuKey, S.gameplayOnly, S.chatKey, S.sprintMode, S.sprintGameKey,
         S.fwdKey, S.cmdDelay, S.zoom);
@@ -169,9 +195,10 @@ static int ClampI(int v, int a, int b) { return v < a ? a : (v > b ? b : v); }
 static void LoadSettings() {
     std::string p = SettingsPath(); if (p.empty()) return;
     FILE* f = fopen(p.c_str(), "r"); if (!f) return;
-    Settings t; char line[512];
+    Settings t; char line[512]; bool fmtOk = false;
     while (fgets(line, sizeof(line), f)) {
         size_t L = strlen(line); while (L && (line[L - 1] == '\n' || line[L - 1] == '\r')) line[--L] = 0;
+        if (strncmp(line, "fmt 2", 5) == 0) { fmtOk = true; continue; }
         int th; float a, b, c;
         if (sscanf(line, "theme %d %f %f %f", &th, &a, &b, &c) == 4) {
             if (th >= 0 && th <= 4) t.theme = th;
@@ -207,7 +234,11 @@ static void LoadSettings() {
         }
     }
     fclose(f);
+    if (!fmtOk) { LogLine("kuro: old-format settings file ignored, using defaults (all modules off)"); return; }
     S = t;
+    int on = 0; for (int i = 0; i < NMOD; i++) if (S.m[i].en) on++;
+    char msg[96]; snprintf(msg, sizeof(msg), "kuro: settings loaded from file, %d module(s) enabled", on);
+    LogLine(msg);
 }
 
 // ---- cursor hooks: while the menu is open the game must not re-center or clip the mouse ----
@@ -215,11 +246,93 @@ using SetCursorPosFn = BOOL(WINAPI*)(int, int);
 using ClipCursorFn = BOOL(WINAPI*)(const RECT*);
 static SetCursorPosFn oSetCursorPos = nullptr;
 static ClipCursorFn oClipCursor = nullptr;
-static BOOL WINAPI hkSetCursorPos(int x, int y) { if (g_menu) return TRUE; return oSetCursorPos(x, y); }
-static BOOL WINAPI hkClipCursor(const RECT* r) { if (g_menu) return oClipCursor ? oClipCursor(nullptr) : TRUE; return oClipCursor(r); }
+static std::atomic<int> g_cSetCur{0}, g_cClip{0}, g_cGetCur{0}, g_cRawData{0}, g_cRawBuf{0};
+static BOOL WINAPI hkSetCursorPos(int x, int y) { if (g_menu) { g_cSetCur++; return TRUE; } return oSetCursorPos(x, y); }
+static BOOL WINAPI hkClipCursor(const RECT* r) { if (g_menu) { g_cClip++; } if (g_menu) return oClipCursor ? oClipCursor(nullptr) : TRUE; return oClipCursor(r); }
+
+// While the menu is open the game must see a frozen mouse: same cursor position, no raw movement, no buttons.
+using GetCursorPosFn = BOOL(WINAPI*)(LPPOINT);
+using GetRawInputDataFn = UINT(WINAPI*)(HRAWINPUT, UINT, LPVOID, PUINT, UINT);
+using GetRawInputBufferFn = UINT(WINAPI*)(PRAWINPUT, PUINT, UINT);
+static GetCursorPosFn oGetCursorPos = nullptr;
+static GetRawInputDataFn oGetRawInputData = nullptr;
+static GetRawInputBufferFn oGetRawInputBuffer = nullptr;
+static POINT g_lockPt = {0, 0};
+static BOOL RealCursorPos(POINT* p) { return oGetCursorPos ? oGetCursorPos(p) : GetCursorPos(p); }
+static BOOL WINAPI hkGetCursorPos(LPPOINT p) {
+    if (g_menu && p) { g_cGetCur++; *p = g_lockPt; return TRUE; }
+    return oGetCursorPos(p);
+}
+using GetCursorInfoFn = BOOL(WINAPI*)(PCURSORINFO);
+static GetCursorInfoFn oGetCursorInfo = nullptr;
+static BOOL WINAPI hkGetCursorInfo(PCURSORINFO ci) {
+    BOOL r = oGetCursorInfo(ci);
+    if (g_menu && r && ci) ci->ptScreenPos = g_lockPt;
+    return r;
+}
+static GetCursorPosFn oGetPhysCursorPos = nullptr;
+static BOOL WINAPI hkGetPhysCursorPos(LPPOINT p) {
+    if (g_menu && p) { *p = g_lockPt; return TRUE; }
+    return oGetPhysCursorPos(p);
+}
+// Take the game's raw mouse registration away while the menu is open (and give it back after).
+static std::vector<RAWINPUTDEVICE> g_savedRid;
+static void FreezeRawMouse() {
+    g_savedRid.clear();
+    UINT n = 0;
+    GetRegisteredRawInputDevices(nullptr, &n, sizeof(RAWINPUTDEVICE));
+    char m[96];
+    if (n) {
+        std::vector<RAWINPUTDEVICE> v(n);
+        if (GetRegisteredRawInputDevices(v.data(), &n, sizeof(RAWINPUTDEVICE)) != (UINT)-1)
+            for (UINT i = 0; i < n; i++) if (v[i].usUsagePage == 1 && v[i].usUsage == 2) g_savedRid.push_back(v[i]);
+    }
+    snprintf(m, sizeof(m), "kuro: raw mouse registrations found: %d", (int)g_savedRid.size());
+    LogLine(m);
+    std::vector<RAWINPUTDEVICE> rm;
+    for (auto d : g_savedRid) { d.dwFlags = RIDEV_REMOVE; d.hwndTarget = nullptr; rm.push_back(d); }
+    if (!rm.empty()) RegisterRawInputDevices(rm.data(), (UINT)rm.size(), sizeof(RAWINPUTDEVICE));
+}
+static void RestoreRawMouse() {
+    if (!g_savedRid.empty()) RegisterRawInputDevices(g_savedRid.data(), (UINT)g_savedRid.size(), sizeof(RAWINPUTDEVICE));
+    g_savedRid.clear();
+}
+static void ZeroMouse(RAWINPUT* ri) {
+    if (!ri || ri->header.dwType != RIM_TYPEMOUSE) return;
+    if (g_menu) {
+        ri->data.mouse.lLastX = 0; ri->data.mouse.lLastY = 0;
+        ri->data.mouse.usButtonFlags = 0; ri->data.mouse.usButtonData = 0; ri->data.mouse.ulRawButtons = 0;
+    } else if (g_zoomHold && (ri->data.mouse.usButtonFlags & RI_MOUSE_WHEEL)) {
+        // wheel belongs to zoom while the zoom key is held, not to the hotbar
+        if (!g_llOk) { g_wheel += (short)ri->data.mouse.usButtonData; g_rawWheelSeen = true; }
+        ri->data.mouse.usButtonFlags &= ~RI_MOUSE_WHEEL; ri->data.mouse.usButtonData = 0;
+    }
+}
+static UINT WINAPI hkGetRawInputData(HRAWINPUT h, UINT cmd, LPVOID data, PUINT size, UINT hdr) {
+    UINT r = oGetRawInputData(h, cmd, data, size, hdr);
+    if (g_menu) g_cRawData++;
+    if ((g_menu || g_zoomHold) && data && cmd == RID_INPUT && r != (UINT)-1) ZeroMouse((RAWINPUT*)data);
+    return r;
+}
+static UINT WINAPI hkGetRawInputBuffer(PRAWINPUT data, PUINT size, UINT hdr) {
+    UINT n = oGetRawInputBuffer(data, size, hdr);
+    if (g_menu) g_cRawBuf++;
+    if ((g_menu || g_zoomHold) && data && n != (UINT)-1) {
+        RAWINPUT* ri = data;
+        for (UINT i = 0; i < n; i++) {
+            ZeroMouse(ri);
+            ri = (RAWINPUT*)(((ULONG_PTR)ri + ri->header.dwSize + 7) & ~(ULONG_PTR)7);
+        }
+    }
+    return n;
+}
 
 // While the menu is open the game gets no mouse or key-press messages (so the camera does not spin and you do not attack).
 static LRESULT CALLBACK KuroWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (!g_menu && g_zoomHold && m == WM_MOUSEWHEEL) {
+        if (!g_llOk && !g_rawWheelSeen) g_wheel += GET_WHEEL_DELTA_WPARAM(w);
+        return 0;
+    }
     if (g_menu && g_init) {
         switch (m) {
         case WM_MOUSEMOVE:
@@ -344,6 +457,48 @@ static bool g_zoomFailed = false;
 static void ZoomOpaqueCB(const ImDrawList*, const ImDrawCmd*) {
     float bf[4] = {0, 0, 0, 0};
     g_ctx->OMSetBlendState(g_opaque, bf, 0xffffffff);
+    if (g_zoomPS) g_ctx->PSSetShader(g_zoomPS, nullptr, 0);
+}
+// Smooth (Catmull-Rom) resampling shader, compiled at runtime. If this fails we fall back to plain bilinear.
+static const char* ZOOM_PS =
+"Texture2D tex : register(t0);\n"
+"SamplerState smp : register(s0);\n"
+"struct PSI { float4 pos : SV_POSITION; float4 col : COLOR0; float2 uv : TEXCOORD0; };\n"
+"float4 main(PSI i) : SV_Target {\n"
+"  uint w, h; tex.GetDimensions(w, h); float2 ts = float2(w, h);\n"
+"  float2 sp = i.uv * ts; float2 t1 = floor(sp - 0.5) + 0.5; float2 f = sp - t1;\n"
+"  float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));\n"
+"  float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);\n"
+"  float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));\n"
+"  float2 w3 = f * f * (-0.5 + 0.5 * f);\n"
+"  float2 w12 = w1 + w2; float2 o12 = w2 / w12;\n"
+"  float2 t0 = (t1 - 1.0) / ts; float2 t3 = (t1 + 2.0) / ts; float2 t12 = (t1 + o12) / ts;\n"
+"  float4 r = 0;\n"
+"  r += tex.SampleLevel(smp, float2(t0.x, t0.y), 0) * w0.x * w0.y;\n"
+"  r += tex.SampleLevel(smp, float2(t12.x, t0.y), 0) * w12.x * w0.y;\n"
+"  r += tex.SampleLevel(smp, float2(t3.x, t0.y), 0) * w3.x * w0.y;\n"
+"  r += tex.SampleLevel(smp, float2(t0.x, t12.y), 0) * w0.x * w12.y;\n"
+"  r += tex.SampleLevel(smp, float2(t12.x, t12.y), 0) * w12.x * w12.y;\n"
+"  r += tex.SampleLevel(smp, float2(t3.x, t12.y), 0) * w3.x * w12.y;\n"
+"  r += tex.SampleLevel(smp, float2(t0.x, t3.y), 0) * w0.x * w3.y;\n"
+"  r += tex.SampleLevel(smp, float2(t12.x, t3.y), 0) * w12.x * w3.y;\n"
+"  r += tex.SampleLevel(smp, float2(t3.x, t3.y), 0) * w3.x * w3.y;\n"
+"  return float4(saturate(r.rgb), 1.0);\n"
+"}\n";
+static void InitZoomShader() {
+    if (g_zoomShaderTried) return;
+    g_zoomShaderTried = true;
+    typedef HRESULT(WINAPI * PFN_Compile)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*, LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
+    HMODULE dll = LoadLibraryA("d3dcompiler_47.dll");
+    if (!dll) { LogLine("kuro: d3dcompiler not found, zoom uses basic smoothing"); return; }
+    PFN_Compile comp = (PFN_Compile)GetProcAddress(dll, "D3DCompile");
+    if (!comp) return;
+    ID3DBlob* blob = nullptr; ID3DBlob* err = nullptr;
+    HRESULT hr = comp(ZOOM_PS, strlen(ZOOM_PS), "zoom", nullptr, nullptr, "main", "ps_5_0", 0, 0, &blob, &err);
+    if (FAILED(hr) || !blob) { LogLine("kuro: zoom shader compile failed, using basic smoothing"); if (err) err->Release(); return; }
+    if (FAILED(g_dev->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &g_zoomPS))) { g_zoomPS = nullptr; LogLine("kuro: zoom shader create failed"); }
+    blob->Release();
+    if (err) err->Release();
 }
 static bool UpdateZoomCopy(IDXGISwapChain* sc) {
     if (g_zoomFailed) return false;
@@ -375,6 +530,7 @@ static bool UpdateZoomCopy(IDXGISwapChain* sc) {
             bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
             g_dev->CreateBlendState(&bd, &g_opaque);
         }
+        InitZoomShader();
         if (g_zoomSrv && g_opaque) { g_ctx->CopyResource(g_zoomTex, bb); ok = true; }
     }
     bb->Release();
@@ -763,10 +919,10 @@ static void MenuZoom() {
     BeginPanel();
     ImGui::AlignTextToFramePadding(); ImGui::Text("Hold key"); ImGui::SameLine(150); KeyButton("zoomkey", &S.m[6].key);
     ImGui::AlignTextToFramePadding(); ImGui::Text("Zoom amount"); ImGui::SameLine(150);
-    ImGui::SetNextItemWidth(260); ImGui::SliderFloat("##zm", &S.zoom, 1.5f, 8.0f, "%.1fx");
+    ImGui::SetNextItemWidth(260); ImGui::SliderFloat("##zm", &S.zoom, 1.2f, 10.0f, "%.1fx");
     ImGui::Spacing();
-    ImGui::TextDisabled("Digital zoom: Kuro enlarges the centre of the screen while you hold the key.");
-    ImGui::TextDisabled("The picture gets softer at high zoom. It does not change the game's FOV.");
+    ImGui::TextDisabled("Hold the key to zoom in. Scroll the mouse wheel while holding it to zoom more or less.");
+    ImGui::TextDisabled("This is a smooth digital zoom of the live picture. It does not change the game's FOV, so it gets softer at high zoom.");
     EndPanel();
 }
 
@@ -775,7 +931,7 @@ static void DrawMenu(ImVec2 disp) {
     float w = fminf(900.f, disp.x - 40.f), h = fminf(720.f, disp.y - 40.f);
     ImGui::SetNextWindowSize(ImVec2(w, h), ImGuiCond_Always);
     ImGui::SetNextWindowPos(ImVec2((disp.x - w) / 2, (disp.y - h) / 2), ImGuiCond_FirstUseEver);
-    ImGui::Begin("KURO CLIENT", nullptr, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings);
+    ImGui::Begin("KURO CLIENT v" KURO_VERSION "###kuro_main", nullptr, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings);
     {
         char hint[64]; snprintf(hint, sizeof(hint), "%s to close", KeyName(S.menuKey));
         ImVec2 wp = ImGui::GetWindowPos();
@@ -818,11 +974,18 @@ static void DrawHud(int i) {
 }
 
 static void OpenMenu() {
+    RealCursorPos(&g_lockPt);
+    g_cSetCur = g_cClip = g_cGetCur = g_cRawData = g_cRawBuf = 0;
     g_menu = true;
+    FreezeRawMouse();
     if (oClipCursor) oClipCursor(nullptr); else ClipCursor(nullptr);
 }
 static void CloseMenu() {
     g_menu = false; g_capId = 0;
+    RestoreRawMouse();
+    { char m[160]; snprintf(m, sizeof(m), "kuro: game calls while menu was open: SetCursorPos=%d ClipCursor=%d GetCursorPos=%d GetRawInputData=%d GetRawInputBuffer=%d",
+        g_cSetCur.load(), g_cClip.load(), g_cGetCur.load(), g_cRawData.load(), g_cRawBuf.load()); LogLine(m); }
+    if (oSetCursorPos) oSetCursorPos(g_lockPt.x, g_lockPt.y);   // put the mouse back where the game had it
     SaveSettings();
 }
 
@@ -834,6 +997,7 @@ static void HandleKeys(ImGuiIO& io, bool focus, bool hidden) {
         if (g_menu) CloseMenu();
         else if (hidden || !S.gameplayOnly || ctrl) OpenMenu();
     }
+    if (g_menu && focus && g_capId == 0 && Pressed(VK_ESCAPE)) CloseMenu();
     bool gameplay = focus && !g_menu && (!S.gameplayOnly || hidden) && !g_sending.load() && g_capId == 0;
 
     if (gameplay) {
@@ -852,6 +1016,78 @@ static void HandleKeys(ImGuiIO& io, bool focus, bool hidden) {
     if (!sp.en) g_sprintOn = false;
     bool want = sp.en && gameplay && g_sprintOn && Down(S.fwdKey);
     if (want != injected) { SendKey(S.sprintGameKey, want); injected = want; }
+}
+
+
+static void ReleaseZoom() {
+    if (g_zoomSrv) { g_zoomSrv->Release(); g_zoomSrv = nullptr; }
+    if (g_zoomTex) { g_zoomTex->Release(); g_zoomTex = nullptr; }
+    g_zw = g_zh = 0; g_zfmt = DXGI_FORMAT_UNKNOWN; g_zoomFailed = false;
+}
+
+// ---- swapchain resize / fullscreen toggle (F11): drop everything that points at the back buffer first ----
+using ResizeFn = HRESULT(__stdcall*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
+using Resize1Fn = HRESULT(__stdcall*)(IDXGISwapChain3*, UINT, UINT, UINT, DXGI_FORMAT, UINT, const UINT*, IUnknown* const*);
+static ResizeFn oResize = nullptr;
+static Resize1Fn oResize1 = nullptr;
+static void ReleaseSwapchainRefs() {
+    if (g_ctx) g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    if (g_rtv) { g_rtv->Release(); g_rtv = nullptr; }
+    ReleaseZoom();
+    ImGui_ImplDX11_InvalidateDeviceObjects();
+    if (g_ctx) g_ctx->Flush();
+}
+static LRESULT CALLBACK LLMouse(int code, WPARAM w, LPARAM l) {
+    if (code == HC_ACTION && w == WM_MOUSEWHEEL && g_zoomHold && !g_menu) {
+        MSLLHOOKSTRUCT* ms = (MSLLHOOKSTRUCT*)l;
+        g_wheel += (short)HIWORD(ms->mouseData);
+        return 1;   // the game never sees this wheel turn (no hotbar scroll)
+    }
+    return CallNextHookEx(nullptr, code, w, l);
+}
+static DWORD WINAPI LLThread(LPVOID) {
+    HHOOK hk = SetWindowsHookExW(WH_MOUSE_LL, LLMouse, GetModuleHandleW(nullptr), 0);
+    if (!hk) { LogLine("kuro: wheel hook failed"); return 0; }
+    g_llOk = true;
+    LogLine("kuro: wheel hook ready");
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    return 0;
+}
+
+static HRESULT __stdcall hkResize(IDXGISwapChain* sc, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT fl) {
+    if (g_init) ReleaseSwapchainRefs();
+    HRESULT hr = oResize(sc, n, w, h, f, fl);
+    if (g_init && SUCCEEDED(hr) && g_dev) MakeRtv(sc);
+    return hr;
+}
+static HRESULT __stdcall hkResize1(IDXGISwapChain3* sc, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT fl, const UINT* mask, IUnknown* const* q) {
+    if (g_init) ReleaseSwapchainRefs();
+    HRESULT hr = oResize1(sc, n, w, h, f, fl, mask, q);
+    if (g_init && SUCCEEDED(hr) && g_dev) MakeRtv(sc);
+    return hr;
+}
+// The game may also build a brand new device when switching modes: rebuild our objects on it.
+static void RebuildForNewDevice(IDXGISwapChain* sc, ID3D11Device* cur) {
+    ImGui_ImplDX11_Shutdown();
+    if (g_rtv) { g_rtv->Release(); g_rtv = nullptr; }
+    ReleaseZoom();
+    if (g_opaque) { g_opaque->Release(); g_opaque = nullptr; }
+    if (g_zoomPS) { g_zoomPS->Release(); g_zoomPS = nullptr; }
+    g_zoomShaderTried = false;
+    if (g_ctx) { g_ctx->Release(); g_ctx = nullptr; }
+    if (g_dev) { g_dev->Release(); g_dev = nullptr; }
+    g_dev = cur;
+    g_dev->GetImmediateContext(&g_ctx);
+    ImGui_ImplDX11_Init(g_dev, g_ctx);
+    MakeRtv(sc);
+    DXGI_SWAP_CHAIN_DESC d{};
+    if (SUCCEEDED(sc->GetDesc(&d)) && d.OutputWindow && d.OutputWindow != g_hwnd) {
+        g_hwnd = d.OutputWindow;
+        if ((WNDPROC)GetWindowLongPtrW(g_hwnd, GWLP_WNDPROC) != KuroWndProc)
+            g_oldWndProc = (WNDPROC)SetWindowLongPtrW(g_hwnd, GWLP_WNDPROC, (LONG_PTR)KuroWndProc);
+    }
+    LogLine("kuro: device changed, overlay rebuilt");
 }
 
 static HRESULT __stdcall hkPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
@@ -876,7 +1112,14 @@ static HRESULT __stdcall hkPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
             LogLine("kuro: swapchain is not DX11 (game may be using DX12). Overlay disabled.");
         }
     }
-    if (g_init && g_rtv) {
+    if (g_init) {
+        ID3D11Device* cur = nullptr;
+        if (SUCCEEDED(sc->GetDevice(__uuidof(ID3D11Device), (void**)&cur)) && cur) {
+            if (cur != g_dev) RebuildForNewDevice(sc, cur); else cur->Release();
+        }
+        if (!g_rtv && g_dev) MakeRtv(sc);
+    }
+    if (g_init && g_rtv && g_dev && g_ctx) {
         auto now = Clock::now();
         float dt = std::chrono::duration<float>(now - g_last).count();
         g_last = now;
@@ -897,6 +1140,8 @@ static HRESULT __stdcall hkPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
         io.DisplaySize = ImVec2((float)d.BufferDesc.Width, (float)d.BufferDesc.Height);
         io.DeltaTime = dt > 0.0001f ? dt : 0.0001f;
 
+        static Clock::time_point lastSave = now;
+        if (g_menu && now - lastSave > std::chrono::seconds(5)) { SaveSettings(); lastSave = now; }
         bool focus = GetForegroundWindow() == g_hwnd;
         bool hidden = CursorHidden();
         HandleKeys(io, focus, hidden);
@@ -905,7 +1150,7 @@ static HRESULT __stdcall hkPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
         io.MouseDrawCursor = g_menu;
         if (g_menu && g_hwnd) {
             POINT pt; RECT rc;
-            if (GetCursorPos(&pt) && ScreenToClient(g_hwnd, &pt) && GetClientRect(g_hwnd, &rc) && rc.right > 0 && rc.bottom > 0)
+            if (RealCursorPos(&pt) && ScreenToClient(g_hwnd, &pt) && GetClientRect(g_hwnd, &rc) && rc.right > 0 && rc.bottom > 0)
                 io.AddMousePosEvent(pt.x * (float)d.BufferDesc.Width / rc.right, pt.y * (float)d.BufferDesc.Height / rc.bottom);
             io.AddMouseButtonEvent(0, l);
             io.AddMouseButtonEvent(1, r);
@@ -917,12 +1162,23 @@ static HRESULT __stdcall hkPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
         }
 
         bool zooming = S.m[6].en && gameplay && Down(S.m[6].key) && S.m[6].key != 0;
-        bool zoomReady = zooming && UpdateZoomCopy(sc);
+        g_zoomHold = zooming;
+        int wheel = g_wheel.exchange(0);
+        if (zooming && wheel != 0) S.zoom = Clamp(S.zoom * powf(1.12f, wheel / 120.f), 1.2f, 10.f);
+        if (!zooming) g_wheel = 0;
+        {   // smooth in / out
+            float target = zooming ? S.zoom : 1.0f;
+            float k = 1.f - expf(-14.f * io.DeltaTime);
+            g_zoomCur += (target - g_zoomCur) * k;
+            if (!zooming && g_zoomCur < 1.015f) g_zoomCur = 1.0f;
+            if (g_menu) g_zoomCur = 1.0f;
+        }
+        bool zoomReady = g_zoomCur > 1.01f && UpdateZoomCopy(sc);
 
         ImGui_ImplDX11_NewFrame();
         ImGui::NewFrame();
         if (zoomReady) {
-            float f = S.zoom < 1.01f ? 1.01f : S.zoom;
+            float f = g_zoomCur < 1.01f ? 1.01f : g_zoomCur;
             float u0 = 0.5f - 0.5f / f, u1 = 0.5f + 0.5f / f;
             ImDrawList* bg = ImGui::GetBackgroundDrawList();
             bg->AddCallback(ZoomOpaqueCB, nullptr);
@@ -963,6 +1219,10 @@ static DWORD WINAPI Init(LPVOID) {
     if (FAILED(hr)) { LogLine("kuro: dummy swapchain failed"); return 0; }
     void** vt = *(void***)sc;
     void* present = vt[8];
+    void* resize = vt[13];
+    void* resize1 = nullptr;
+    { IDXGISwapChain3* sc3 = nullptr;
+      if (SUCCEEDED(sc->QueryInterface(__uuidof(IDXGISwapChain3), (void**)&sc3)) && sc3) { resize1 = (*(void***)sc3)[39]; sc3->Release(); } }
     sc->Release(); dev->Release(); ctx->Release();
     DestroyWindow(hwnd);
     UnregisterClassA("hud_dummy", wc.hInstance);
@@ -970,12 +1230,26 @@ static DWORD WINAPI Init(LPVOID) {
     if (MH_Initialize() != MH_OK) { LogLine("kuro: MH_Initialize failed"); return 0; }
     if (MH_CreateHook(present, (void*)hkPresent, (void**)&oPresent) != MH_OK ||
         MH_EnableHook(present) != MH_OK) { LogLine("kuro: hook failed"); return 0; }
-    LogLine("kuro: Present hooked");
+    LogLine("kuro: build " KURO_VERSION ": Present hooked");
+    { HANDLE t = CreateThread(nullptr, 0, LLThread, nullptr, 0, nullptr); if (t) CloseHandle(t); }
+    {
+        bool r0 = resize && MH_CreateHook(resize, (void*)hkResize, (void**)&oResize) == MH_OK && MH_EnableHook(resize) == MH_OK;
+        bool r1 = resize1 && MH_CreateHook(resize1, (void*)hkResize1, (void**)&oResize1) == MH_OK && MH_EnableHook(resize1) == MH_OK;
+        char m[80]; snprintf(m, sizeof(m), "kuro: resize hooks ResizeBuffers=%d ResizeBuffers1=%d", r0, r1);
+        LogLine(m);
+    }
     // Cursor hooks (optional: if they fail the menu still works from pause / chat screens).
     if (MH_CreateHookApi(L"user32", "SetCursorPos", (void*)hkSetCursorPos, (void**)&oSetCursorPos) == MH_OK &&
         MH_CreateHookApi(L"user32", "ClipCursor", (void*)hkClipCursor, (void**)&oClipCursor) == MH_OK) {
-        MH_EnableHook(MH_ALL_HOOKS);
         LogLine("kuro: cursor hooks ready");
+        bool a = MH_CreateHookApi(L"user32", "GetCursorPos", (void*)hkGetCursorPos, (void**)&oGetCursorPos) == MH_OK;
+        bool b = MH_CreateHookApi(L"user32", "GetRawInputData", (void*)hkGetRawInputData, (void**)&oGetRawInputData) == MH_OK;
+        bool c = MH_CreateHookApi(L"user32", "GetRawInputBuffer", (void*)hkGetRawInputBuffer, (void**)&oGetRawInputBuffer) == MH_OK;
+        MH_CreateHookApi(L"user32", "GetCursorInfo", (void*)hkGetCursorInfo, (void**)&oGetCursorInfo);
+        MH_CreateHookApi(L"user32", "GetPhysicalCursorPos", (void*)hkGetPhysCursorPos, (void**)&oGetPhysCursorPos);
+        char msg[96]; snprintf(msg, sizeof(msg), "kuro: mouse-freeze hooks GetCursorPos=%d GetRawInputData=%d GetRawInputBuffer=%d", a, b, c);
+        LogLine(msg);
+        MH_EnableHook(MH_ALL_HOOKS);
     } else {
         LogLine("kuro: cursor hooks failed");
     }
