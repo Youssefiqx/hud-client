@@ -2,10 +2,12 @@
 // HUD overlay (FPS / CPS / Ping) for Minecraft Bedrock on Windows.
 // Hooks IDXGISwapChain::Present, so it does not depend on game version offsets.
 //
-// This build also carries the Stage 0 cape probe: read-only diagnostics that
-// check which signatures and offsets resolve on this game version and log the
-// local player's skin fields. It changes nothing in the game. Every guessed
-// memory read is guarded so a wrong guess cannot crash the game.
+// This build carries the Stage 0b cape probe: read-only diagnostics that find
+// the game's classes through RTTI (version independent), locate the live
+// LocalPlayer / Level / ClientInstance instances, verify Level by calling the
+// one signature that still matches (getRuntimeActorList), then log the player
+// map and the skin fields. It changes nothing in the game. Every guessed read
+// is guarded so a wrong guess cannot crash the game.
 // Results are written to Desktop\cape_probe.txt (fallbacks: user profile, TEMP).
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -162,11 +164,10 @@ static HRESULT __stdcall hkPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
     return oPresent(sc, sync, flags);
 }
 
-// ==================== Cape probe (Stage 0) ====================
-// Read-only diagnostics. Logs which signature patterns from the open-source
-// Bedrock client scene resolve in this build of the game, then walks
-// ClientInstance -> LocalPlayer -> Level -> player map -> PlayerSkin with
-// guarded reads only, and logs the skin fields. Nothing is written to the game.
+// ==================== Cape probe (Stage 0b: RTTI) ====================
+// Read-only diagnostics. Finds classes by name through the RTTI tables baked
+// into the exe (no per-version signatures needed), finds live instances by
+// their vtables, then logs the player map and skin fields.
 
 static char g_probePath[MAX_PATH] = {0};
 
@@ -193,7 +194,6 @@ static bool RdU32(uintptr_t a, uint32_t& v) { return SafeRead((const void*)a, &v
 
 static uintptr_t g_base = 0;
 static size_t g_size = 0;
-
 static bool InModule(uintptr_t a) { return a >= g_base && a < g_base + g_size; }
 
 // Reads a MSVC std::string (32 bytes: 16 inline/ptr, size at +16, cap at +24).
@@ -218,9 +218,8 @@ static bool ReadStr(uintptr_t a, char* out, size_t outCap) {
     return true;
 }
 
-// ---- signature scanning ----
+// ---- the one signature that still matches: Level::getRuntimeActorList ----
 struct Pat { const char* name; const char* pat; };
-
 static int ParsePat(const char* s, unsigned char* bytes, unsigned char* mask) {
     int n = 0;
     while (*s) {
@@ -240,8 +239,6 @@ static int ParsePat(const char* s, unsigned char* bytes, unsigned char* mask) {
     }
     return n;
 }
-
-// Counts matches across committed readable pages of the main module.
 static int ScanPat(const char* pat, uintptr_t* out, int maxOut) {
     unsigned char bytes[256], mask[256];
     int len = ParsePat(pat, bytes, mask);
@@ -259,7 +256,6 @@ static int ScanPat(const char* pat, uintptr_t* out, int maxOut) {
         if (ok) {
             for (uintptr_t p = rStart; p + len <= rEnd && found < maxOut; p++) {
                 bool m = true;
-                // pages are verified committed+readable, so direct compare is safe
                 for (int i = 0; i < len; i++) {
                     if (mask[i] && ((const unsigned char*)p)[i] != bytes[i]) { m = false; break; }
                 }
@@ -271,26 +267,7 @@ static int ScanPat(const char* pat, uintptr_t* out, int maxOut) {
     return found;
 }
 
-// ---- ClientInstance::update hook: captures the ClientInstance pointer ----
-using CIUpdateFn = void(__fastcall*)(void* ci, bool a2);
-static CIUpdateFn oCIUpdate = nullptr;
-static std::atomic<void*> g_ci{nullptr};
-
-static void __fastcall hkCIUpdate(void* ci, bool a2) {
-    if (!g_ci && ci) g_ci = ci;
-    oCIUpdate(ci, a2);
-}
-
-// ---- SEH-wrapped calls into the game ----
-static bool CallVFunc0(void* obj, int idx, void** out) {
-    __try {
-        void** vt = *(void***)obj;
-        auto fn = (void*(__fastcall*)(void*))vt[idx];
-        *out = fn(obj);
-    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
-    return *out != nullptr;
-}
-
+// ---- SEH-wrapped call into the game ----
 struct RawVec { void* first; void* last; void* end; };
 static bool CallRTAL(void* fnAddr, void* level, RawVec* out) {
     __try {
@@ -328,255 +305,330 @@ static void LogImage(uintptr_t img, const char* label) {
         (unsigned long long)blobPtr, (unsigned long long)blobA, (unsigned long long)blobSize);
 }
 
-// versioned candidate offsets collected from open-source clients across versions
-static const uintptr_t kLevelOffs[] = {0x1D8, 0x230, 0x250, 0x258, 0x260, 0x288, 0x290};
+// ---- PE sections ----
+struct Section { uintptr_t start; size_t size; };
+static Section FindSection(const char* want) {
+    Section s{0, 0};
+    auto* dos = (IMAGE_DOS_HEADER*)g_base;
+    if (!g_base || dos->e_magic != IMAGE_DOS_SIGNATURE) return s;
+    auto* nt = (IMAGE_NT_HEADERS*)(g_base + dos->e_lfanew);
+    auto* sec = IMAGE_FIRST_SECTION(nt);
+    for (int i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+        char nm[9]; memcpy(nm, sec[i].Name, 8); nm[8] = 0;
+        if (_stricmp(nm, want) == 0) { s.start = g_base + sec[i].VirtualAddress; s.size = sec[i].Misc.VirtualSize; return s; }
+    }
+    return s;
+}
+
+// ---- RTTI walk: class name -> vtables ----
+struct VtInfo { uintptr_t vt; int32_t offset; char cls[96]; };
+static VtInfo g_vts[512];
+static int g_nVt = 0;
+static int g_totalClasses = 0;
+
+static bool NameInteresting(const char* nm) {
+    return strstr(nm, "LocalPlayer") || strstr(nm, "ClientInstance") ||
+           strstr(nm, "Level") || strstr(nm, "Skin") ||
+           strstr(nm, "Player") || strstr(nm, "Packet");
+}
+
+static void ScanRTTI() {
+    Section rd = FindSection(".rdata");
+    if (!rd.start) { PLog("FAIL: no .rdata section"); return; }
+    uintptr_t rStart = rd.start, rEnd = rd.start + rd.size;
+    g_totalClasses = 0; g_nVt = 0;
+    for (uintptr_t p = rStart + 8; p + 8 <= rEnd; p += 8) {
+        uint64_t col = *(uint64_t*)(p - 8);
+        if (col < rStart || col + 24 > rEnd) continue;
+        if (*(uint32_t*)col != 1) continue;                       // COL signature (x64)
+        if (*(uint32_t*)(col + 20) != (uint32_t)(col - g_base)) continue; // pSelf sanity
+        uint32_t tdRva = *(uint32_t*)(col + 12);
+        uintptr_t td = g_base + tdRva;
+        if (td < rStart || td + 24 > rEnd) continue;
+        uint64_t tdvt = *(uint64_t*)td;                            // type_info vtable
+        if (!InModule(tdvt)) continue;
+        const char* nm = (const char*)(td + 16);
+        if ((uintptr_t)nm + 4 >= rEnd) continue;
+        if (nm[0] != '.' || nm[1] != '?' || nm[2] != 'A') continue;
+        int len = 0;
+        while (len < 120 && (uintptr_t)nm + len < rEnd && nm[len]) {
+            if (nm[len] < 32 || nm[len] > 126) break;
+            len++;
+        }
+        if (len < 6 || len >= 120) continue;
+        g_totalClasses++;
+        if (!NameInteresting(nm) || g_nVt >= 512) continue;
+        VtInfo& v = g_vts[g_nVt++];
+        v.vt = p;
+        v.offset = *(int32_t*)(col + 8);
+        strncpy_s(v.cls, nm, 95);
+        PLog("  class %-52s vt rva 0x%llX subobj off %d", v.cls,
+            (unsigned long long)(p - g_base), v.offset);
+    }
+    PLog("RTTI: %d polymorphic classes found, %d interesting vtables kept", g_totalClasses, g_nVt);
+}
+
+// ---- instance scan: find live objects by vtable ----
+struct Inst { int vtIdx; uintptr_t holder; uintptr_t obj; uintptr_t base; };
+static Inst g_inst[1024];
+static int g_nInst = 0;
+
+static bool HasClass(int vtIdx, const char* sub) { return strstr(g_vts[vtIdx].cls, sub) != nullptr; }
+static int CountClass(const char* sub) {
+    int n = 0;
+    for (int i = 0; i < g_nInst; i++) if (HasClass(g_inst[i].vtIdx, sub)) n++;
+    return n;
+}
+
+// The caller guarantees [start, start+size) is committed and readable, so the
+// slot read is direct; only the candidate object deref is guarded.
+static void ScanRangeForInstances(uintptr_t start, size_t size) {
+    for (uintptr_t p = start; p + 8 <= start + size && g_nInst < 1024; p += 8) {
+        uint64_t val = *(uint64_t*)p;
+        if (val < 0x10000 || val > 0x00007FFFFFFFFFFF || (val & 7)) continue;
+        if (InModule((uintptr_t)val)) continue; // game objects live on the heap
+        uint64_t vt = 0;
+        if (!SafeRead((const void*)val, &vt, 8) || !vt) continue;
+        for (int i = 0; i < g_nVt; i++) {
+            if (g_vts[i].vt == (uintptr_t)vt) {
+                bool dup = false;
+                for (int j = 0; j < g_nInst; j++) if (g_inst[j].obj == (uintptr_t)val) { dup = true; break; }
+                if (!dup) {
+                    Inst& in = g_inst[g_nInst++];
+                    in.vtIdx = i; in.holder = p; in.obj = (uintptr_t)val;
+                    in.base = (uintptr_t)val - g_vts[i].offset;
+                }
+                break;
+            }
+        }
+    }
+}
+
+static void FindInstances() {
+    g_nInst = 0;
+    Section data = FindSection(".data");
+    Section bss = FindSection(".bss");
+    if (data.start) ScanRangeForInstances(data.start, data.size);
+    if (bss.start) ScanRangeForInstances(bss.start, bss.size);
+    PLog("instance scan (.data/.bss): %d candidates", g_nInst);
+    if (CountClass("LocalPlayer") > 0 && CountClass("Level") > 0) return;
+    // fallback: scan every committed private read/write region (heap etc.)
+    PLog("some classes missing in static memory; scanning heap regions (slower)...");
+    uintptr_t addr = 0x10000;
+    while (addr < 0x00007FFFFFFFFFFF && g_nInst < 1024) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery((LPCVOID)addr, &mbi, sizeof(mbi))) break;
+        uintptr_t rEnd = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+        if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE &&
+            (mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY)) &&
+            !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
+            ScanRangeForInstances((uintptr_t)mbi.BaseAddress, mbi.RegionSize);
+        }
+        addr = rEnd > addr ? rEnd : addr + 0x10000;
+        if (CountClass("LocalPlayer") > 0 && CountClass("Level") > 0) break;
+    }
+    PLog("instance scan total: %d candidates", g_nInst);
+}
+
+// ---- player map + skin dump (needs confirmed Level) ----
 static const uintptr_t kMapOffs[] = {0x4E0, 0x4E8, 0x4F8, 0x960, 0xB68, 0xB98, 0xBF0, 0xBF8,
                                      0xC08, 0x1BC8, 0x1C88, 0x1E98, 0x1EA8, 0x25F0, 0x2608};
 
 static int g_stage = 0;
 
+static void DumpSkinChain(uintptr_t level, uintptr_t lp) {
+    // is Level reachable from a LocalPlayer field? (useful for later stages)
+    for (uintptr_t off = 0x80; off <= 0x600; off += 8) {
+        uint64_t p = 0;
+        if (RdU64(lp + off, p) && p == level) { PLog("note: Level also reachable at lp+0x%03X", (unsigned)off); break; }
+    }
+    // dump LocalPlayer pointer fields for offline analysis
+    PLog("LocalPlayer object fields (pointers to vtable-backed objects):");
+    for (uintptr_t off = 0x80; off <= 0x600; off += 8) {
+        uint64_t p = 0, vt = 0;
+        if (RdU64(lp + off, p) && p && RdU64(p, vt) && InModule(vt))
+            PLog("  lp+0x%03X -> 0x%llX (vtbl rva 0x%llX)", (unsigned)off,
+                (unsigned long long)p, (unsigned long long)(vt - g_base));
+    }
+
+    auto mapLooksValid = [&](uint64_t mp, uint64_t& outSize, uint64_t& outFirst) -> bool {
+        uint64_t head = 0, size = 0;
+        if (!RdU64(mp, head) || !RdU64(mp + 8, size)) return false;
+        if (size < 1 || size > 512 || !head) return false;
+        uint64_t first = 0;
+        if (!RdU64(head, first)) return false;
+        if (!first || first == head) return false;
+        uint64_t dummy = 0;
+        if (!RdU64(first, dummy)) return false;
+        outSize = size; outFirst = first;
+        return true;
+    };
+    uintptr_t mapOff = 0; uint64_t mapPtr = 0, mapSize = 0, mapFirst = 0;
+    auto tryMapOff = [&](uintptr_t off, bool historical) -> bool {
+        uint64_t mp = 0;
+        if (!RdU64(level + off, mp) || !mp) return false;
+        uint64_t sz = 0, first = 0;
+        if (!mapLooksValid(mp, sz, first)) return false;
+        char name[64]; bool nameOk = ReadStr(first + 56, name, sizeof(name));
+        PLog("  map cand lvl+0x%04X%s: size=%llu first node name %s%s%s",
+            (unsigned)off, historical ? " (known offset)" : "",
+            (unsigned long long)sz, nameOk ? "\"" : "", nameOk ? name : "?", nameOk ? "\"" : "");
+        if (nameOk && !mapOff) { mapOff = off; mapPtr = mp; mapSize = sz; mapFirst = first; }
+        return nameOk;
+    };
+    PLog("player map scan:");
+    for (uintptr_t o : kMapOffs) tryMapOff(o, true);
+    for (uintptr_t off = 0x380; off <= 0x2800 && !mapOff; off += 8) {
+        bool known = false;
+        for (uintptr_t o : kMapOffs) if (o == off) known = true;
+        if (!known) tryMapOff(off, false);
+    }
+    PLog("player map: %s (lvl+0x%04X, %llu entries)", mapOff ? "FOUND" : "not found",
+        (unsigned)mapOff, (unsigned long long)mapSize);
+    if (!mapOff) { PLog("PROBE DONE (stopped: no player map)"); return; }
+
+    uint64_t node = mapFirst;
+    for (int e = 0; e < 4 && node; e++) {
+        uint64_t id = 0; RdU64(node + 32, id);
+        unsigned char uuid[16]; SafeRead((const void*)(node + 40), uuid, 16);
+        char name[64] = "?", xuid[64] = "?";
+        bool nameOk = ReadStr(node + 56, name, sizeof(name));
+        ReadStr(node + 88, xuid, sizeof(xuid));
+        PLog("entry %d: id=%llu name=%s xuid=%s uuid=%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+            e, (unsigned long long)id, nameOk ? name : "?", xuid,
+            uuid[3], uuid[2], uuid[1], uuid[0], uuid[5], uuid[4], uuid[7], uuid[6],
+            uuid[8], uuid[9], uuid[10], uuid[11], uuid[12], uuid[13], uuid[14], uuid[15]);
+        HexDump(node + 32, 0x140, "entry raw");
+        uintptr_t skinA = node + 32 + 0x80;
+        char sid[80];
+        PLog("  interp A (PlayerSkin at entry+0x80):");
+        if (ReadStr(skinA + 0x00, sid, sizeof(sid))) PLog("    mId = %s", sid); else PLog("    mId unreadable");
+        if (ReadStr(skinA + 0x40, sid, sizeof(sid))) PLog("    mFullId = %s", sid);
+        LogImage(skinA + 0xA0, "A mSkinImage @+0xA0");
+        LogImage(skinA + 0xD0, "A mCapeImage @+0xD0");
+        if (ReadStr(skinA + 0x178, sid, sizeof(sid))) PLog("    A mCapeId @+0x178 = %s", sid);
+        else PLog("    A mCapeId empty/unreadable");
+        uint64_t impl = 0;
+        if (RdU64(skinA, impl) && impl) {
+            uint64_t t = 0;
+            if (RdU64(impl, t)) {
+                PLog("  interp B (wrapper: impl=0x%llX):", (unsigned long long)impl);
+                HexDump(impl, 0x40, "impl header");
+                for (uintptr_t base2 : {(uintptr_t)0, (uintptr_t)8, (uintptr_t)0x10}) {
+                    if (ReadStr(impl + base2, sid, sizeof(sid)))
+                        PLog("    impl+0x%X looks like mId: %s", (unsigned)base2, sid);
+                }
+                for (uintptr_t base2 : {(uintptr_t)0, (uintptr_t)8, (uintptr_t)0x10}) {
+                    char lbl[64];
+                    sprintf_s(lbl, "B skin@impl+0x%X mSkinImage", (unsigned)base2);
+                    LogImage(impl + base2 + 0xA0, lbl);
+                    sprintf_s(lbl, "B skin@impl+0x%X mCapeImage", (unsigned)base2);
+                    LogImage(impl + base2 + 0xD0, lbl);
+                }
+            }
+        }
+        uint64_t next = 0;
+        if (!RdU64(node, next) || !next || next == node) break;
+        uint64_t head = 0; RdU64(mapPtr, head);
+        if (next == head) break;
+        node = next;
+    }
+}
+
 // Inner body: may use C++ objects freely. The SEH guard lives in ProbeRun()
 // because MSVC forbids __try in a function whose locals need unwinding.
 static void ProbeRunInner() {
     int& stage = g_stage;
-        stage = 1;
-        // game version
-        char exePath[MAX_PATH];
-        GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        DWORD vsz = GetFileVersionInfoSizeA(exePath, nullptr);
-        PLog("exe: %s", exePath);
-        if (vsz > 0) {
-            std::vector<unsigned char> vd(vsz);
-            if (GetFileVersionInfoA(exePath, 0, vsz, vd.data())) {
-                VS_FIXEDFILEINFO* fi = nullptr; UINT fl = 0;
-                if (VerQueryValueA(vd.data(), "\\", (LPVOID*)&fi, &fl) && fi)
-                    PLog("file version: %u.%u.%u.%u",
-                        HIWORD(fi->dwFileVersionMS), LOWORD(fi->dwFileVersionMS),
-                        HIWORD(fi->dwFileVersionLS), LOWORD(fi->dwFileVersionLS));
+    stage = 1;
+    char exePath[MAX_PATH];
+    GetModuleFileNameA(nullptr, exePath, MAX_PATH);
+    DWORD vsz = GetFileVersionInfoSizeA(exePath, nullptr);
+    PLog("exe: %s", exePath);
+    if (vsz > 0) {
+        std::vector<unsigned char> vd(vsz);
+        if (GetFileVersionInfoA(exePath, 0, vsz, vd.data())) {
+            VS_FIXEDFILEINFO* fi = nullptr; UINT fl = 0;
+            if (VerQueryValueA(vd.data(), "\\", (LPVOID*)&fi, &fl) && fi)
+                PLog("file version: %u.%u.%u.%u",
+                    HIWORD(fi->dwFileVersionMS), LOWORD(fi->dwFileVersionMS),
+                    HIWORD(fi->dwFileVersionLS), LOWORD(fi->dwFileVersionLS));
+        }
+    }
+    PLog("module base: 0x%llX size: 0x%llX", (unsigned long long)g_base, (unsigned long long)g_size);
+
+    stage = 2;
+    // the one signature that matched on 26.60
+    uintptr_t hits[8];
+    int nRtal = ScanPat("40 53 48 83 EC 30 48 81 C1 10", hits, 8);
+    uintptr_t rtal = (nRtal == 1) ? hits[0] : 0;
+    PLog("sig RTAL#5 matches=%d%s", nRtal, rtal ? "  (unique)" : "");
+
+    stage = 3;
+    PLog("scanning RTTI tables...");
+    ScanRTTI();
+    if (g_totalClasses == 0) {
+        PLog("RTTI_EMPTY: no RTTI classes decoded. Next step would be a targeted memory dump round.");
+        PLog("PROBE DONE (stopped: no RTTI)");
+        return;
+    }
+
+    stage = 4;
+    // instance scan, retried until the player is inside a world
+    uintptr_t lp = 0;
+    int lpVtIdx = -1;
+    for (int t = 0; t < 30; t++) { // up to ~150 s
+        FindInstances();
+        for (int i = 0; i < g_nInst; i++) {
+            if (HasClass(g_inst[i].vtIdx, "LocalPlayer") && g_vts[g_inst[i].vtIdx].offset == 0) {
+                lp = g_inst[i].obj; lpVtIdx = g_inst[i].vtIdx; break;
             }
         }
-        PLog("module base: 0x%llX size: 0x%llX", (unsigned long long)g_base, (unsigned long long)g_size);
+        if (lp) break;
+        PLog("waiting for local player (join a world)... %ds", t * 5);
+        Sleep(5000);
+    }
+    PLog("LocalPlayer: %s (0x%llX, class %s)", lp ? "found" : "NOT found",
+        (unsigned long long)lp, lpVtIdx >= 0 ? g_vts[lpVtIdx].cls : "?");
+    for (int i = 0; i < g_nInst; i++)
+        if (HasClass(g_inst[i].vtIdx, "ClientInstance"))
+            PLog("ClientInstance candidate: 0x%llX (held at rva 0x%llX, class %s, off %d)",
+                (unsigned long long)g_inst[i].base, (unsigned long long)(g_inst[i].holder - g_base),
+                g_vts[g_inst[i].vtIdx].cls, g_vts[g_inst[i].vtIdx].offset);
+    if (!lp) { PLog("PROBE DONE (stopped: no LocalPlayer instance)"); return; }
 
-        stage = 2;
-        // signature scans
-        const Pat pats[] = {
-            {"ClientInstance::update", "48 89 5c 24 ? 48 89 74 24 ? 55 57 41 56 48 8d 6c 24 ? 48 81 ec ? ? ? ? 48 8b f1 e8 ? ? ? ? 48 8b d8"},
-            {"getLocalPlayerIndex#A", "49 8B 00 49 8B C8 48 8B 80 ? ? ? ? FF 15 ? ? ? ? 48 85 C0 0F 84 ? ? ? ? 48 8B C8"},
-            {"getLocalPlayerIndex#B", "49 8B 00 49 8B C8 48 8B 80 ? ? ? ? FF 15 ? ? ? ? 48 85 C0 0F 84 ? ? ? ? 0F"},
-            {"RTAL#1", "48 89 5C 24 ? 55 56 57 48 83 EC ? 48 8B F2 48 89 54 24 ? 33 D2"},
-            {"RTAL#2", "48 89 5C 24 18 55 56 57 48 83 EC 40 48 8B FA 48 89 54 24 30"},
-            {"RTAL#3", "40 53 48 83 EC 30 48 81 C1 50"},
-            {"RTAL#4", "40 53 48 83 EC 30 48 81 C1 40"},
-            {"RTAL#5", "40 53 48 83 EC 30 48 81 C1 10"},
-            {"RTAL#6", "40 53 48 83 EC 30 48 81 C1 C0"},
-            {"RTAL#7", "40 53 48 83 EC 30 48 81 C1 E0 1C 00 00"},
-            {"RTAL#8", "40 53 48 83 EC 30 48 81 C1 C8 1C 00 00"},
-            {"RTAL#9", "40 53 48 83 EC 30 48 81 C1 D8 1C 00 00"},
-            {"RTAL#10", "40 53 48 83 EC 30 48 81 C1 78"},
-            {"RTAL#11", "40 53 48 83 EC 30 48 81 C1 D8"},
-        };
-        uintptr_t hits[8];
-        int nCIUpdate = ScanPat(pats[0].pat, hits, 8);
-        PLog("sig %-24s matches=%d%s", pats[0].name, nCIUpdate,
-            nCIUpdate > 0 ? "" : "  <-- NOT FOUND");
-        uintptr_t ciUpdateAddr = (nCIUpdate == 1) ? hits[0] : 0;
-        if (nCIUpdate >= 1) PLog("  first at rva 0x%llX", (unsigned long long)(hits[0] - g_base));
-
-        uintptr_t glpiAddr = 0;
-        for (int i = 1; i <= 2; i++) {
-            int n = ScanPat(pats[i].pat, hits, 8);
-            PLog("sig %-24s matches=%d%s", pats[i].name, n, n == 0 ? "  <-- NOT FOUND" : "");
-            if (n == 1 && !glpiAddr) glpiAddr = hits[0];
-        }
-        uintptr_t rtal[4]; int nRtal = 0;
-        for (int i = 3; i < 14; i++) {
-            int n = ScanPat(pats[i].pat, hits, 8);
-            PLog("sig %-24s matches=%d%s", pats[i].name, n, n == 0 ? "" : (n == 1 ? "  (unique)" : "  (multiple)"));
-            if (n == 1 && nRtal < 4) rtal[nRtal++] = hits[0];
-        }
-
-        stage = 3;
-        // hook ClientInstance::update to capture the instance
-        if (ciUpdateAddr) {
-            MH_Initialize();
-            if (MH_CreateHook((void*)ciUpdateAddr, (void*)hkCIUpdate, (void**)&oCIUpdate) == MH_OK &&
-                MH_EnableHook((void*)ciUpdateAddr) == MH_OK)
-                PLog("hooked ClientInstance::update, waiting for capture...");
-            else { PLog("FAIL: could not hook ClientInstance::update"); ciUpdateAddr = 0; }
-        }
-        for (int i = 0; i < 240 && !g_ci; i++) Sleep(250); // up to 60 s
-        PLog("ClientInstance: %s (0x%llX)", g_ci.load() ? "captured" : "NOT captured", (unsigned long long)(uintptr_t)g_ci.load());
-        if (!g_ci) { PLog("PROBE DONE (stopped: no ClientInstance)"); return; }
-
-        stage = 4;
-        // getLocalPlayer vfunc
-        void* lp = nullptr;
-        if (glpiAddr) {
-            int32_t raw = 0;
-            if (!SafeRead((const void*)(glpiAddr + 9), &raw, 4)) { PLog("FAIL: cannot read vfunc index"); }
-            int idx = raw / 8;
-            PLog("getLocalPlayer vfunc index = %d", idx);
-            if (idx > 0 && idx < 400) {
-                for (int t = 0; t < 75 && !lp; t++) { // up to 150 s, waits for world join
-                    void* out = nullptr;
-                    if (CallVFunc0(g_ci.load(), idx, &out)) {
-                        uint64_t vt = 0;
-                        if (RdU64((uintptr_t)out, vt) && InModule(vt)) lp = out;
-                    }
-                    if (!lp) {
-                        if (t % 8 == 0) PLog("waiting for local player (join a world)... %ds", t * 2);
-                        Sleep(2000);
-                    }
-                }
-            } else PLog("FAIL: vfunc index out of range");
-        } else PLog("FAIL: getLocalPlayerIndex sig not unique/found");
-        PLog("LocalPlayer: %s (0x%llX)", lp ? "found" : "NOT found", (unsigned long long)(uintptr_t)lp);
-        if (!lp) { PLog("PROBE DONE (stopped: no LocalPlayer)"); return; }
-
-        stage = 5;
-        // dump LocalPlayer pointer fields 0x100..0x400 for offline analysis
-        PLog("LocalPlayer object fields (pointers to vtable-backed objects):");
-        for (uintptr_t off = 0x100; off <= 0x400; off += 8) {
-            uint64_t p = 0, vt = 0;
-            if (RdU64((uintptr_t)lp + off, p) && p && RdU64(p, vt) && InModule(vt))
-                PLog("  lp+0x%03X -> 0x%llX (vtbl rva 0x%llX)", (unsigned)off,
-                    (unsigned long long)p, (unsigned long long)(vt - g_base));
-        }
-
-        stage = 6;
-        // find Level: candidate offsets, verified by calling getRuntimeActorList
-        uintptr_t level = 0, levelOff = 0;
-        struct Cand { uintptr_t off; uint64_t ptr; };
-        Cand cands[80]; int nCand = 0;
-        auto addCand = [&](uintptr_t off) {
-            if (nCand >= 80) return;
-            for (int i = 0; i < nCand; i++) if (cands[i].off == off) return;
-            uint64_t p = 0, vt = 0;
-            if (RdU64((uintptr_t)lp + off, p) && p && RdU64(p, vt) && InModule(vt)) {
-                cands[nCand].off = off; cands[nCand].ptr = p; nCand++;
+    stage = 5;
+    // validate Level candidates with the unique RTAL sig
+    uintptr_t level = 0; int levelVtIdx = -1;
+    if (rtal) {
+        for (int i = 0; i < g_nInst && !level; i++) {
+            if (!HasClass(g_inst[i].vtIdx, "Level")) continue;
+            RawVec v{};
+            bool ok = CallRTAL((void*)rtal, (void*)g_inst[i].base, &v);
+            if (!ok || !v.first || !v.last) { PLog("  level cand 0x%llX (%s): call failed", (unsigned long long)g_inst[i].base, g_vts[g_inst[i].vtIdx].cls); continue; }
+            uint64_t cnt = ((uintptr_t)v.last - (uintptr_t)v.first) / 8;
+            if (cnt == 0 || cnt > 20000) { PLog("  level cand 0x%llX (%s): implausible count %llu", (unsigned long long)g_inst[i].base, g_vts[g_inst[i].vtIdx].cls, (unsigned long long)cnt); continue; }
+            bool hasLP = false;
+            for (uint64_t k = 0; k < cnt && k < 512; k++) {
+                uint64_t e = 0;
+                if (RdU64((uintptr_t)v.first + k * 8, e) && e == lp) { hasLP = true; break; }
             }
-        };
-        for (uintptr_t o : kLevelOffs) addCand(o);
-        for (uintptr_t off = 0x100; off <= 0x400; off += 8) addCand(off);
-        PLog("Level candidates (vtable-backed ptr fields): %d", nCand);
-
-        if (nRtal == 0) PLog("note: no unique getRuntimeActorList sig; Level cannot be call-verified");
-        for (int c = 0; c < nCand && !level; c++) {
-            for (int f = 0; f < nRtal && !level; f++) {
-                RawVec v{};
-                bool ok = CallRTAL((void*)rtal[f], (void*)cands[c].ptr, &v);
-                if (!ok || !v.first || !v.last) continue;
-                uint64_t cnt = ((uintptr_t)v.last - (uintptr_t)v.first) / 8;
-                if (cnt == 0 || cnt > 20000) { PLog("  cand lp+0x%03X fn#%d: called, implausible count %llu", (unsigned)cands[c].off, f + 1, (unsigned long long)cnt); continue; }
-                bool hasLP = false;
-                for (uint64_t i = 0; i < cnt && i < 512; i++) {
-                    uint64_t e = 0;
-                    if (RdU64((uintptr_t)v.first + i * 8, e) && e == (uint64_t)(uintptr_t)lp) { hasLP = true; break; }
-                }
-                PLog("  cand lp+0x%03X fn#%d: called ok, actors=%llu, contains LocalPlayer=%s",
-                    (unsigned)cands[c].off, f + 1, (unsigned long long)cnt, hasLP ? "YES" : "no");
-                if (hasLP) { level = cands[c].ptr; levelOff = cands[c].off; }
-            }
+            PLog("  level cand 0x%llX (%s): actors=%llu contains LocalPlayer=%s",
+                (unsigned long long)g_inst[i].base, g_vts[g_inst[i].vtIdx].cls,
+                (unsigned long long)cnt, hasLP ? "YES" : "no");
+            if (hasLP) { level = g_inst[i].base; levelVtIdx = g_inst[i].vtIdx; }
         }
-        PLog("Level: %s (ptr 0x%llX at lp+0x%03X)", level ? "CONFIRMED" : "not confirmed",
-            (unsigned long long)level, (unsigned)levelOff);
-        if (!level) { PLog("PROBE DONE (stopped: no Level)"); return; }
+    } else PLog("note: RTAL#5 not unique this run; Level cannot be call-verified");
+    PLog("Level: %s (0x%llX%s)", level ? "CONFIRMED" : "not confirmed",
+        (unsigned long long)level, levelVtIdx >= 0 ? g_vts[levelVtIdx].cls : "");
+    if (!level) { PLog("PROBE DONE (stopped: no Level)"); return; }
 
-        stage = 7;
-        // find the player map inside Level
-        auto mapLooksValid = [&](uint64_t mp, uint64_t& outSize, uint64_t& outFirst) -> bool {
-            uint64_t head = 0, size = 0;
-            if (!RdU64(mp, head) || !RdU64(mp + 8, size)) return false;
-            if (size < 1 || size > 512 || !head) return false;
-            uint64_t first = 0, back = 0;
-            if (!RdU64(head, first) || !RdU64(head + 8, back)) return false;
-            if (!first || first == head) return false;
-            uint64_t dummy = 0;
-            if (!RdU64(first, dummy)) return false;
-            outSize = size; outFirst = first;
-            return true;
-        };
-        uintptr_t mapOff = 0; uint64_t mapPtr = 0, mapSize = 0, mapFirst = 0;
-        auto tryMapOff = [&](uintptr_t off, bool historical) -> bool {
-            uint64_t mp = 0;
-            if (!RdU64(level + off, mp) || !mp) return false;
-            uint64_t sz = 0, first = 0;
-            if (!mapLooksValid(mp, sz, first)) return false;
-            char name[64]; bool nameOk = ReadStr(first + 56, name, sizeof(name));
-            PLog("  map cand lvl+0x%04X%s: size=%llu first node name %s%s%s",
-                (unsigned)off, historical ? " (known offset)" : "",
-                (unsigned long long)sz, nameOk ? "\"" : "", nameOk ? name : "?", nameOk ? "\"" : "");
-            if (nameOk && !mapOff) { mapOff = off; mapPtr = mp; mapSize = sz; mapFirst = first; }
-            return nameOk;
-        };
-        PLog("player map scan:");
-        for (uintptr_t o : kMapOffs) tryMapOff(o, true);
-        for (uintptr_t off = 0x380; off <= 0x2800 && !mapOff; off += 8) {
-            bool known = false;
-            for (uintptr_t o : kMapOffs) if (o == off) known = true;
-            if (!known) tryMapOff(off, false);
-        }
-        PLog("player map: %s (lvl+0x%04X, %llu entries)", mapOff ? "FOUND" : "not found",
-            (unsigned)mapOff, (unsigned long long)mapSize);
-        if (!mapOff) { PLog("PROBE DONE (stopped: no player map)"); return; }
+    stage = 6;
+    DumpSkinChain(level, lp);
 
-        stage = 8;
-        // dump entries + skin interpretation attempts
-        uint64_t node = mapFirst;
-        for (int e = 0; e < 4 && node; e++) {
-            uint64_t id = 0; RdU64(node + 32, id);
-            unsigned char uuid[16]; SafeRead((const void*)(node + 40), uuid, 16);
-            char name[64] = "?", xuid[64] = "?";
-            bool nameOk = ReadStr(node + 56, name, sizeof(name));
-            ReadStr(node + 88, xuid, sizeof(xuid));
-            PLog("entry %d: id=%llu name=%s xuid=%s uuid=%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
-                e, (unsigned long long)id, nameOk ? name : "?", xuid,
-                uuid[3], uuid[2], uuid[1], uuid[0], uuid[5], uuid[4], uuid[7], uuid[6],
-                uuid[8], uuid[9], uuid[10], uuid[11], uuid[12], uuid[13], uuid[14], uuid[15]);
-            HexDump(node + 32, 0x140, "entry raw");
-            // interpretation A: classic PlayerSkin struct directly at entry+0x80
-            uintptr_t skinA = node + 32 + 0x80;
-            char sid[80];
-            PLog("  interp A (PlayerSkin at entry+0x80):");
-            if (ReadStr(skinA + 0x00, sid, sizeof(sid))) PLog("    mId = %s", sid); else PLog("    mId unreadable");
-            if (ReadStr(skinA + 0x40, sid, sizeof(sid))) PLog("    mFullId = %s", sid);
-            LogImage(skinA + 0xA0, "A mSkinImage @+0xA0");
-            LogImage(skinA + 0xD0, "A mCapeImage @+0xD0");
-            if (ReadStr(skinA + 0x178, sid, sizeof(sid))) PLog("    A mCapeId @+0x178 = %s", sid);
-            else PLog("    A mCapeId empty/unreadable");
-            // interpretation B: 1.21.90+ shared_ptr wrapper at entry+0x80
-            uint64_t impl = 0;
-            if (RdU64(skinA, impl) && impl) {
-                uint64_t t = 0;
-                if (RdU64(impl, t)) {
-                    PLog("  interp B (wrapper: impl=0x%llX):", (unsigned long long)impl);
-                    HexDump(impl, 0x40, "impl header");
-                    for (uintptr_t base2 : {(uintptr_t)0, (uintptr_t)8, (uintptr_t)0x10}) {
-                        if (ReadStr(impl + base2, sid, sizeof(sid)))
-                            PLog("    impl+0x%X looks like mId: %s", (unsigned)base2, sid);
-                    }
-                    for (uintptr_t base2 : {(uintptr_t)0, (uintptr_t)8, (uintptr_t)0x10}) {
-                        char lbl[64];
-                        sprintf_s(lbl, "B skin@impl+0x%X mSkinImage", (unsigned)base2);
-                        LogImage(impl + base2 + 0xA0, lbl);
-                        sprintf_s(lbl, "B skin@impl+0x%X mCapeImage", (unsigned)base2);
-                        LogImage(impl + base2 + 0xD0, lbl);
-                    }
-                }
-            }
-            uint64_t next = 0;
-            if (!RdU64(node, next) || !next || next == node) break;
-            // stop if we wrapped around to the sentinel
-            uint64_t head = 0; RdU64(mapPtr, head);
-            if (next == head) break;
-            node = next;
-        }
-
-        stage = 9;
-        PLog("SUMMARY: update_sig=%s ci=%s glpi_sig=%s lp=%s rtal_sigs=%d level=%s map=%s",
-            ciUpdateAddr ? "ok" : "missing", g_ci ? "ok" : "no", glpiAddr ? "ok" : "missing",
-            lp ? "ok" : "no", nRtal, level ? "confirmed" : "no", mapOff ? "found" : "no");
-        PLog("PROBE DONE");
+    stage = 7;
+    PLog("SUMMARY: rtti_classes=%d lp=%s level=%s map_done=yes",
+        g_totalClasses, lp ? "ok" : "no", level ? "confirmed" : "no");
+    PLog("PROBE DONE");
 }
 
 static void ProbeRun() {
@@ -599,7 +651,6 @@ static DWORD WINAPI ProbeThread(LPVOID) {
             g_size = nt->OptionalHeader.SizeOfImage;
         }
     }
-    // log file: Desktop, fallback user profile, fallback TEMP
     char dir[MAX_PATH];
     DWORD n = GetEnvironmentVariableA("USERPROFILE", dir, MAX_PATH);
     bool picked = false;
@@ -609,15 +660,13 @@ static DWORD WINAPI ProbeThread(LPVOID) {
         if (t) { picked = true; fclose(t); }
         if (!picked) { strcpy_s(g_probePath, dir); strcat_s(g_probePath, "\\cape_probe.txt"); }
     }
-    if (!picked) {
-        if (!g_probePath[0]) {
-            GetTempPathA(MAX_PATH, g_probePath);
-            strcat_s(g_probePath, "cape_probe.txt");
-        }
+    if (!g_probePath[0]) {
+        GetTempPathA(MAX_PATH, g_probePath);
+        strcat_s(g_probePath, "cape_probe.txt");
     }
     FILE* t = nullptr; fopen_s(&t, g_probePath, "w");
     if (t) fclose(t);
-    PLog("=== cape probe stage 0 ===");
+    PLog("=== cape probe stage 0b (RTTI) ===");
     ProbeRun();
     return 0;
 }
