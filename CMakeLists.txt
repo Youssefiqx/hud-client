@@ -1,4 +1,3 @@
-
 cmake_minimum_required(VERSION 3.20)
 project(HudClient C CXX)
 set(CMAKE_CXX_STANDARD 17)
@@ -19,5 +18,5 @@ target_include_directories(hud PRIVATE ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/b
 target_link_libraries(hud PRIVATE d3d11 dxgi iphlpapi ws2_32)
 set_target_properties(hud PROPERTIES OUTPUT_NAME "hud")
 
-add_executable(injector src/injector.cpp)
-target_link_libraries(injector PRIVATE advapi32 shell32)
+add_executable(injector WIN32 src/injector.cpp)
+target_link_libraries(injector PRIVATE user32 gdi32 advapi32 shell32 comdlg32)

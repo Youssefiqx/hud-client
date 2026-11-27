@@ -1,8 +1,6 @@
-1) Make a new repo on github.com (name: hud-client, Public or Private).
-2) Add file > Upload files. Drag the CONTENTS of this folder (CMakeLists.txt, src, .github) in. Commit.
-   If the .github folder does not upload: Add file > Create new file, name it
-   .github/workflows/build.yml  and paste the text of build_yml.txt, then Commit.
-3) Open the Actions tab. Wait for "build" to go green (3-6 min).
-4) Open the run, scroll to Artifacts, download hud-client. Unzip.
-5) Open Minecraft to the main menu. Run injector.exe (next to hud.dll).
-6) FPS / CPS / Ping appear top-left. Log file: %TEMP%\hud_log.txt (UWP: may be in the game's temp folder).
+Kuro Client project.
+Upload: GitHub repo > Add file > Upload files > drag CMakeLists.txt, src and .github (same names replace the old files) > Commit.
+Actions > build > Artifacts > hud-client.
+In the zip you get: hud.dll and injector.exe. injector.exe IS the Kuro Launcher now (rename it to "Kuro Launcher.exe").
+Keep hud.dll in the same folder as the launcher. Open the launcher, press Launch.
+Config file: C:\Users\Public\KuroClient\kuro_settings.txt  (Settings > Export / Import config in the launcher).
