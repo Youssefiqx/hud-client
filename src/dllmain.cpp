@@ -1,4 +1,3 @@
-
 // HUD overlay (FPS / CPS / Ping) for Minecraft Bedrock on Windows.
 // Hooks IDXGISwapChain::Present, so it does not depend on game version offsets.
 //
@@ -335,9 +334,20 @@ static bool NameInteresting(const char* nm) {
 static void ScanRTTI() {
     Section rd = FindSection(".rdata");
     if (!rd.start) { PLog("FAIL: no .rdata section"); return; }
+    PLog("sections: .rdata [0x%llX .. 0x%llX) size 0x%llX",
+        (unsigned long long)rd.start, (unsigned long long)(rd.start + rd.size), (unsigned long long)rd.size);
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery((LPCVOID)rd.start, &mbi, sizeof(mbi)))
+        PLog("  .rdata state=0x%lX protect=0x%lX regionSize=0x%llX", mbi.State, mbi.Protect, (unsigned long long)mbi.RegionSize);
     uintptr_t rStart = rd.start, rEnd = rd.start + rd.size;
     g_totalClasses = 0; g_nVt = 0;
+    uintptr_t nextReport = rStart + 0x800000;
     for (uintptr_t p = rStart + 8; p + 8 <= rEnd; p += 8) {
+        if (p >= nextReport) {
+            PLog("  rtti scan progress: rva 0x%llX (%d classes, %d kept so far)",
+                (unsigned long long)(p - g_base), g_totalClasses, g_nVt);
+            nextReport += 0x800000;
+        }
         uint64_t col = *(uint64_t*)(p - 8);
         if (col < rStart || col + 24 > rEnd) continue;
         if (*(uint32_t*)col != 1) continue;                       // COL signature (x64)
@@ -355,13 +365,19 @@ static void ScanRTTI() {
             if (nm[len] < 32 || nm[len] > 126) break;
             len++;
         }
-        if (len < 6 || len >= 120) continue;
+        if (len < 6) continue;
         g_totalClasses++;
-        if (!NameInteresting(nm) || g_nVt >= 512) continue;
+        // copy into a bounded, NUL-terminated local buffer BEFORE any CRT call:
+        // decorated template names can be long, and *_s functions terminate the
+        // process on overrun instead of truncating - that was the stage 3 crash.
+        char clsBuf[100];
+        int clen = len > 94 ? 94 : len;
+        memcpy(clsBuf, nm, clen); clsBuf[clen] = 0;
+        if (!NameInteresting(clsBuf) || g_nVt >= 512) continue;
         VtInfo& v = g_vts[g_nVt++];
         v.vt = p;
         v.offset = *(int32_t*)(col + 8);
-        strncpy_s(v.cls, nm, 95);
+        memcpy(v.cls, clsBuf, clen + 1);
         PLog("  class %-52s vt rva 0x%llX subobj off %d", v.cls,
             (unsigned long long)(p - g_base), v.offset);
     }
@@ -408,6 +424,9 @@ static void FindInstances() {
     g_nInst = 0;
     Section data = FindSection(".data");
     Section bss = FindSection(".bss");
+    PLog("sections: .data [0x%llX size 0x%llX] .bss [0x%llX size 0x%llX]",
+        (unsigned long long)data.start, (unsigned long long)data.size,
+        (unsigned long long)bss.start, (unsigned long long)bss.size);
     if (data.start) ScanRangeForInstances(data.start, data.size);
     if (bss.start) ScanRangeForInstances(bss.start, bss.size);
     PLog("instance scan (.data/.bss): %d candidates", g_nInst);
