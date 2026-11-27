@@ -87,12 +87,17 @@ static void MakeRtv(IDXGISwapChain* sc) {
 }
 
 // ======================= Kuro Client settings =======================
-static const int NMOD = 3;
-static const char* MOD_NAME[NMOD] = {"FPS", "CPS", "Ping"};
-static const char* MOD_DESC[NMOD] = {"Shows frames per second", "Clicks per second", "Server latency"};
+static const int NMOD = 7;     // 0 FPS, 1 CPS, 2 Ping (styled HUD boxes), 3 Sprint, 4 Commands, 5 Auto GG, 6 Zoom
+static const int NHUD = 3;
+static const char* MOD_NAME[NMOD] = {"FPS", "CPS", "Ping", "Sprint", "Commands", "GG", "Zoom"};
+static const char* MOD_DESC[NMOD] = {"Shows frames per second", "Clicks per second", "Server latency",
+    "Toggle or hold sprint", "Keys that send commands", "Key that sends your gg", "Hold a key to zoom"};
+static const int MAXCMD = 8;
 
 struct Mod {
     bool en = true;
+    int key = 0;                                // keybind (toggle for HUD modules, action key for others)
+    bool showStatus = true;                     // Sprint: show the status box
     float scale = 1.0f, alpha = 0.75f, rounding = 8.0f, border = 2.0f;
     float text[3] = {0.922f, 0.902f, 1.0f};   // #EBE6FF
     float bg[3] = {0.133f, 0.102f, 0.243f};   // #221A3E
@@ -100,18 +105,38 @@ struct Mod {
     bool showBg = true, showBd = true;
     float x = 10, y = 10;
 };
+struct CmdEntry { char text[96] = {0}; int key = 0; };
 struct Settings {
     Mod m[NMOD];
     int theme = 0;                              // 0 Ice Purple, 1 Frost, 2 Violet, 3 Rose, 4 Custom
     float custom[3] = {0.62f, 0.55f, 1.0f};
-    Settings() { m[0].y = 10; m[1].y = 50; m[2].y = 90; }
+    int menuKey = 0x4B;                         // K
+    bool gameplayOnly = true;                   // keybinds only fire while playing (not in chat / menus)
+    int chatKey = 0x54;                         // T
+    int sprintMode = 0;                         // 0 toggle, 1 hold
+    int sprintGameKey = 0xA2;                   // Left Ctrl = sprint in Minecraft
+    int fwdKey = 0x57;                          // W
+    int cmdDelay = 150;                         // ms to wait after opening chat
+    CmdEntry cmds[MAXCMD];
+    int ncmds = 0;
+    char gg[32] = "gg";
+    float zoom = 3.0f;
+    Settings() {
+        m[0].y = 10; m[1].y = 50; m[2].y = 90; m[3].y = 130;
+        m[3].key = 0x56;   // V
+        m[6].key = 0x5A;   // Z
+    }
 };
 static Settings S;
-static bool g_menu = false, g_rshiftDown = false;
+static bool g_menu = false;
 static int g_page = -1;          // -1 = module grid, else module index
 static bool g_posDirty = false;  // force HUD positions to be re-applied
 static HWND g_hwnd = nullptr;
 static WNDPROC g_oldWndProc = nullptr;
+static bool g_cur[256] = {}, g_prev[256] = {};
+static unsigned g_capId = 0;     // id of the keybind button waiting for a key (0 = none)
+static std::atomic<bool> g_sending{false};
+static bool g_sprintOn = false;
 
 static const char* THEME_NAME[5] = {"Ice Purple", "Frost", "Violet", "Rose", "Custom"};
 static const float THEME_RGB[4][3] = {
@@ -127,31 +152,53 @@ static void SaveSettings() {
     std::string p = SettingsPath(); if (p.empty()) return;
     FILE* f = fopen(p.c_str(), "w"); if (!f) return;
     fprintf(f, "theme %d %f %f %f\n", S.theme, S.custom[0], S.custom[1], S.custom[2]);
+    fprintf(f, "gen %d %d %d %d %d %d %d %f\n", S.menuKey, S.gameplayOnly, S.chatKey, S.sprintMode, S.sprintGameKey,
+        S.fwdKey, S.cmdDelay, S.zoom);
+    fprintf(f, "gg %s\n", S.gg);
     for (int i = 0; i < NMOD; i++) {
         const Mod& m = S.m[i];
-        fprintf(f, "mod %d %d %f %f %f %f %d %d %f %f %f %f %f %f %f %f %f %f %f\n", i, m.en, m.scale, m.alpha, m.rounding,
-            m.border, m.showBg, m.showBd, m.x, m.y, m.text[0], m.text[1], m.text[2], m.bg[0], m.bg[1], m.bg[2],
-            m.bd[0], m.bd[1], m.bd[2]);
+        fprintf(f, "mod %d %d %d %d %f %f %f %f %d %d %f %f %f %f %f %f %f %f %f %f %f\n", i, m.en, m.key, m.showStatus,
+            m.scale, m.alpha, m.rounding, m.border, m.showBg, m.showBd, m.x, m.y, m.text[0], m.text[1], m.text[2],
+            m.bg[0], m.bg[1], m.bg[2], m.bd[0], m.bd[1], m.bd[2]);
     }
+    for (int i = 0; i < S.ncmds; i++) fprintf(f, "cmd %d %d %s\n", i, S.cmds[i].key, S.cmds[i].text);
     fclose(f);
 }
 static float Clamp(float v, float a, float b) { return v < a ? a : (v > b ? b : v); }
+static int ClampI(int v, int a, int b) { return v < a ? a : (v > b ? b : v); }
 static void LoadSettings() {
     std::string p = SettingsPath(); if (p.empty()) return;
     FILE* f = fopen(p.c_str(), "r"); if (!f) return;
     Settings t; char line[512];
     while (fgets(line, sizeof(line), f)) {
+        size_t L = strlen(line); while (L && (line[L - 1] == '\n' || line[L - 1] == '\r')) line[--L] = 0;
         int th; float a, b, c;
         if (sscanf(line, "theme %d %f %f %f", &th, &a, &b, &c) == 4) {
             if (th >= 0 && th <= 4) t.theme = th;
             t.custom[0] = Clamp(a, 0, 1); t.custom[1] = Clamp(b, 0, 1); t.custom[2] = Clamp(c, 0, 1);
             continue;
         }
-        int i, en, sb, sd; Mod m;
-        if (sscanf(line, "mod %d %d %f %f %f %f %d %d %f %f %f %f %f %f %f %f %f %f %f", &i, &en, &m.scale, &m.alpha,
-                &m.rounding, &m.border, &sb, &sd, &m.x, &m.y, &m.text[0], &m.text[1], &m.text[2], &m.bg[0], &m.bg[1],
-                &m.bg[2], &m.bd[0], &m.bd[1], &m.bd[2]) == 19 && i >= 0 && i < NMOD) {
-            m.en = en != 0; m.showBg = sb != 0; m.showBd = sd != 0;
+        int g1, g2, g3, g4, g5, g6, g7; float z;
+        if (sscanf(line, "gen %d %d %d %d %d %d %d %f", &g1, &g2, &g3, &g4, &g5, &g6, &g7, &z) == 8) {
+            t.menuKey = ClampI(g1, 0, 255); t.gameplayOnly = g2 != 0; t.chatKey = ClampI(g3, 0, 255);
+            t.sprintMode = g4 ? 1 : 0; t.sprintGameKey = ClampI(g5, 0, 255); t.fwdKey = ClampI(g6, 0, 255);
+            t.cmdDelay = ClampI(g7, 50, 1000); t.zoom = Clamp(z, 1.5f, 8.f);
+            continue;
+        }
+        char word[32];
+        if (sscanf(line, "gg %31[^\n]", word) == 1) { strncpy(t.gg, word, 31); t.gg[31] = 0; continue; }
+        int ci, ck; char txt[96];
+        if (sscanf(line, "cmd %d %d %95[^\n]", &ci, &ck, txt) == 3 && ci >= 0 && ci < MAXCMD) {
+            strncpy(t.cmds[ci].text, txt, 95); t.cmds[ci].text[95] = 0; t.cmds[ci].key = ClampI(ck, 0, 255);
+            if (ci + 1 > t.ncmds) t.ncmds = ci + 1;
+            continue;
+        }
+        int i, en, ss, sb, sd; Mod m;
+        if (sscanf(line, "mod %d %d %d %d %f %f %f %f %d %d %f %f %f %f %f %f %f %f %f %f %f", &i, &en, &m.key, &ss, &m.scale,
+                &m.alpha, &m.rounding, &m.border, &sb, &sd, &m.x, &m.y, &m.text[0], &m.text[1], &m.text[2], &m.bg[0],
+                &m.bg[1], &m.bg[2], &m.bd[0], &m.bd[1], &m.bd[2]) == 21 && i >= 0 && i < NMOD) {
+            m.en = en != 0; m.showStatus = ss != 0; m.showBg = sb != 0; m.showBd = sd != 0;
+            m.key = ClampI(m.key, 0, 255);
             m.scale = Clamp(m.scale, 0.5f, 3.f); m.alpha = Clamp(m.alpha, 0, 1);
             m.rounding = Clamp(m.rounding, 0, 20); m.border = Clamp(m.border, 0, 6);
             m.x = Clamp(m.x, 0, 8000); m.y = Clamp(m.y, 0, 8000);
@@ -163,17 +210,175 @@ static void LoadSettings() {
     S = t;
 }
 
-// While the menu is open and the mouse is over it, keep mouse clicks away from the game.
+// ---- cursor hooks: while the menu is open the game must not re-center or clip the mouse ----
+using SetCursorPosFn = BOOL(WINAPI*)(int, int);
+using ClipCursorFn = BOOL(WINAPI*)(const RECT*);
+static SetCursorPosFn oSetCursorPos = nullptr;
+static ClipCursorFn oClipCursor = nullptr;
+static BOOL WINAPI hkSetCursorPos(int x, int y) { if (g_menu) return TRUE; return oSetCursorPos(x, y); }
+static BOOL WINAPI hkClipCursor(const RECT* r) { if (g_menu) return oClipCursor ? oClipCursor(nullptr) : TRUE; return oClipCursor(r); }
+
+// While the menu is open the game gets no mouse or key-press messages (so the camera does not spin and you do not attack).
 static LRESULT CALLBACK KuroWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
-    if (g_menu && g_init && ImGui::GetCurrentContext() && ImGui::GetIO().WantCaptureMouse) {
+    if (g_menu && g_init) {
         switch (m) {
+        case WM_MOUSEMOVE:
         case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
         case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_RBUTTONDBLCLK:
+        case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_XBUTTONDOWN: case WM_XBUTTONUP:
         case WM_MOUSEWHEEL:
+        case WM_KEYDOWN: case WM_SYSKEYDOWN: case WM_CHAR:
             return 0;
+        case WM_INPUT:
+            return DefWindowProcW(h, m, w, l);
         }
     }
     return CallWindowProcW(g_oldWndProc, h, m, w, l);
+}
+
+// ---- keyboard / input injection ----
+static bool IsExtended(int vk) {
+    switch (vk) { case 0xA3: case 0xA5: case 0x2D: case 0x2E: case 0x24: case 0x23: case 0x21: case 0x22:
+    case 0x25: case 0x26: case 0x27: case 0x28: case 0x90: case 0x6F: return true; }
+    return false;
+}
+static void SendKey(int vk, bool down) {
+    if (vk <= 0 || vk > 254) return;
+    INPUT in{}; in.type = INPUT_KEYBOARD;
+    in.ki.wVk = (WORD)vk;
+    in.ki.wScan = (WORD)MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+    in.ki.dwFlags = KEYEVENTF_SCANCODE | (down ? 0 : KEYEVENTF_KEYUP) | (IsExtended(vk) ? KEYEVENTF_EXTENDEDKEY : 0);
+    SendInput(1, &in, sizeof(in));
+}
+static void TapKey(int vk) { SendKey(vk, true); Sleep(15); SendKey(vk, false); Sleep(15); }
+static void TypeChar(wchar_t c) {
+    SHORT r = VkKeyScanW(c);
+    if (r == -1 || (r & 0x600)) {   // not on this layout, or needs Ctrl/Alt: send as unicode
+        INPUT in[2]{};
+        in[0].type = INPUT_KEYBOARD; in[0].ki.wScan = c; in[0].ki.dwFlags = KEYEVENTF_UNICODE;
+        in[1] = in[0]; in[1].ki.dwFlags |= KEYEVENTF_KEYUP;
+        SendInput(2, in, sizeof(INPUT)); Sleep(15);
+        return;
+    }
+    bool shift = (r & 0x100) != 0;
+    if (shift) SendKey(VK_LSHIFT, true);
+    TapKey(r & 0xFF);
+    if (shift) SendKey(VK_LSHIFT, false);
+}
+struct SendJob { char text[128]; int chatKey; int delay; };
+static DWORD WINAPI SendThread(LPVOID p) {
+    SendJob* j = (SendJob*)p;
+    TapKey(j->chatKey);
+    Sleep(j->delay);
+    wchar_t w[128];
+    int n = MultiByteToWideChar(CP_UTF8, 0, j->text, -1, w, 128);
+    for (int i = 0; i + 1 < n; i++) TypeChar(w[i]);
+    Sleep(40);
+    TapKey(VK_RETURN);
+    delete j;
+    g_sending = false;
+    return 0;
+}
+static void QueueSend(const char* text) {
+    if (!text || !text[0] || g_sending) return;
+    g_sending = true;
+    SendJob* j = new SendJob{};
+    strncpy(j->text, text, 127);
+    j->chatKey = S.chatKey ? S.chatKey : 0x54;
+    j->delay = S.cmdDelay;
+    HANDLE h = CreateThread(nullptr, 0, SendThread, j, 0, nullptr);
+    if (h) CloseHandle(h); else { delete j; g_sending = false; }
+}
+
+static bool Pressed(int vk) { return vk > 0 && vk < 256 && g_cur[vk] && !g_prev[vk]; }
+static bool Down(int vk) { return vk > 0 && vk < 256 && g_cur[vk]; }
+
+static bool CursorHidden() {
+    CURSORINFO ci{sizeof(ci)};
+    if (!GetCursorInfo(&ci)) return false;
+    return !(ci.flags & CURSOR_SHOWING) || ci.hCursor == nullptr;
+}
+
+// Typing into the menu: read keys by polling (no dependence on game messages).
+static void FeedKeys(ImGuiIO& io) {
+    static Clock::time_point nextRep[256];
+    HKL hkl = GetKeyboardLayout(GetWindowThreadProcessId(g_hwnd, nullptr));
+    bool shift = g_cur[VK_LSHIFT] || g_cur[VK_RSHIFT];
+    bool caps = (GetKeyState(VK_CAPITAL) & 1) != 0;
+    auto now = Clock::now();
+    for (int vk = 8; vk < 255; vk++) {
+        if ((vk >= 0x10 && vk <= 0x12) || (vk >= 0xA0 && vk <= 0xA5)) continue;
+        if (!g_cur[vk]) continue;
+        bool fire = false;
+        if (!g_prev[vk]) { fire = true; nextRep[vk] = now + std::chrono::milliseconds(450); }
+        else if (now >= nextRep[vk]) { fire = true; nextRep[vk] = now + std::chrono::milliseconds(35); }
+        if (!fire) continue;
+        ImGuiKey k = ImGuiKey_None;
+        switch (vk) {
+        case VK_BACK: k = ImGuiKey_Backspace; break;
+        case VK_DELETE: k = ImGuiKey_Delete; break;
+        case VK_LEFT: k = ImGuiKey_LeftArrow; break;
+        case VK_RIGHT: k = ImGuiKey_RightArrow; break;
+        case VK_HOME: k = ImGuiKey_Home; break;
+        case VK_END: k = ImGuiKey_End; break;
+        case VK_RETURN: k = ImGuiKey_Enter; break;
+        }
+        if (k != ImGuiKey_None) { io.AddKeyEvent(k, true); io.AddKeyEvent(k, false); continue; }
+        if (!io.WantTextInput) continue;
+        BYTE ks[256] = {0};
+        if (shift) ks[VK_SHIFT] = 0x80;
+        if (caps) ks[VK_CAPITAL] = 1;
+        WCHAR buf[4] = {0};
+        UINT sc = MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC, hkl);
+        int n = ToUnicodeEx(vk, sc, ks, buf, 4, 4, hkl);
+        if (n == 1 && buf[0] >= 32) io.AddInputCharacter(buf[0]);
+    }
+}
+
+// ---- zoom: crop the centre of the finished game frame and scale it up (digital zoom) ----
+static ID3D11Texture2D* g_zoomTex = nullptr;
+static ID3D11ShaderResourceView* g_zoomSrv = nullptr;
+static ID3D11BlendState* g_opaque = nullptr;
+static UINT g_zw = 0, g_zh = 0; static DXGI_FORMAT g_zfmt = DXGI_FORMAT_UNKNOWN;
+static bool g_zoomFailed = false;
+static void ZoomOpaqueCB(const ImDrawList*, const ImDrawCmd*) {
+    float bf[4] = {0, 0, 0, 0};
+    g_ctx->OMSetBlendState(g_opaque, bf, 0xffffffff);
+}
+static bool UpdateZoomCopy(IDXGISwapChain* sc) {
+    if (g_zoomFailed) return false;
+    ID3D11Texture2D* bb = nullptr;
+    if (FAILED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&bb)) || !bb) return false;
+    D3D11_TEXTURE2D_DESC d; bb->GetDesc(&d);
+    bool ok = false;
+    if (d.SampleDesc.Count == 1) {
+        if (!g_zoomTex || d.Width != g_zw || d.Height != g_zh || d.Format != g_zfmt) {
+            if (g_zoomSrv) { g_zoomSrv->Release(); g_zoomSrv = nullptr; }
+            if (g_zoomTex) { g_zoomTex->Release(); g_zoomTex = nullptr; }
+            D3D11_TEXTURE2D_DESC nd = d;
+            nd.BindFlags = D3D11_BIND_SHADER_RESOURCE; nd.Usage = D3D11_USAGE_DEFAULT; nd.CPUAccessFlags = 0; nd.MiscFlags = 0;
+            nd.MipLevels = 1; nd.ArraySize = 1;
+            if (SUCCEEDED(g_dev->CreateTexture2D(&nd, nullptr, &g_zoomTex))) {
+                if (FAILED(g_dev->CreateShaderResourceView(g_zoomTex, nullptr, &g_zoomSrv))) {
+                    D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
+                    sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D; sv.Texture2D.MipLevels = 1;
+                    sv.Format = (d.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS) ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+                    g_dev->CreateShaderResourceView(g_zoomTex, &sv, &g_zoomSrv);
+                }
+            }
+            g_zw = d.Width; g_zh = d.Height; g_zfmt = d.Format;
+            if (!g_zoomSrv) { g_zoomFailed = true; LogLine("kuro: zoom texture setup failed on this swapchain format"); }
+        }
+        if (!g_opaque) {
+            D3D11_BLEND_DESC bd{};
+            bd.RenderTarget[0].BlendEnable = FALSE;
+            bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+            g_dev->CreateBlendState(&bd, &g_opaque);
+        }
+        if (g_zoomSrv && g_opaque) { g_ctx->CopyResource(g_zoomTex, bb); ok = true; }
+    }
+    bb->Release();
+    return ok;
 }
 
 // ======================= helpers =======================
@@ -230,10 +435,55 @@ static bool Toggle(const char* id, bool* v, ImVec2 pos) {
     return clicked;
 }
 
+static const char* KeyName(int vk) {
+    static char bufs[8][40]; static int idx = 0;
+    char* b = bufs[idx++ & 7];
+    if (vk <= 0) return "None";
+    if (vk == 4) return "Mouse 3";
+    if (vk == 5) return "Mouse 4";
+    if (vk == 6) return "Mouse 5";
+    UINT sc = MapVirtualKeyA(vk, MAPVK_VK_TO_VSC);
+    LONG lp = (LONG)(sc << 16) | (IsExtended(vk) ? (1 << 24) : 0);
+    if (GetKeyNameTextA(lp, b, 40) <= 0) snprintf(b, 40, "Key %d", vk);
+    return b;
+}
+
+// Button that shows a key and waits for the next key press when clicked. Esc clears the key.
+static void KeyButton(const char* id, int* vk, float w = 120.f) {
+    ImGui::PushID(id);
+    unsigned gid = ImGui::GetID("kb");
+    bool cap = (g_capId == gid);
+    char label[64];
+    snprintf(label, sizeof(label), "%s###kbtn", cap ? "Press a key..." : KeyName(*vk));
+    if (ImGui::Button(label, ImVec2(w, 26))) { g_capId = cap ? 0 : gid; cap = (g_capId == gid); }
+    if (cap) {
+        for (int k = 3; k < 255; k++) {
+            if (k == VK_SHIFT || k == VK_CONTROL || k == VK_MENU) continue;
+            if (g_cur[k] && !g_prev[k]) {
+                if (k == VK_ESCAPE) *vk = 0; else *vk = k;
+                g_capId = 0;
+                break;
+            }
+        }
+    }
+    ImGui::PopID();
+}
+
 static void HudText(int i, char* buf, size_t n) {
     if (i == 0) snprintf(buf, n, "FPS: %d", (int)g_frames.size());
     else if (i == 1) snprintf(buf, n, "CPS: %d | %d", (int)g_lmb.size(), (int)g_rmb.size());
-    else { int p = g_ping.load(); if (p >= 0) snprintf(buf, n, "Ping: %d ms", p); else snprintf(buf, n, "Ping: --"); }
+    else if (i == 2) { int p = g_ping.load(); if (p >= 0) snprintf(buf, n, "Ping: %d ms", p); else snprintf(buf, n, "Ping: --"); }
+    else snprintf(buf, n, g_sprintOn ? (S.sprintMode ? "Sprint: Holding" : "Sprint: Toggled") : "Sprint: Off");
+}
+
+static void PreviewStr(int i, char* b, size_t n) {
+    if (i == 0) snprintf(b, n, "%d", (int)g_frames.size());
+    else if (i == 1) snprintf(b, n, "%d | %d", (int)g_lmb.size(), (int)g_rmb.size());
+    else if (i == 2) { int p = g_ping.load(); if (p >= 0) snprintf(b, n, "%d ms", p); else snprintf(b, n, "--"); }
+    else if (i == 3) snprintf(b, n, "%s", S.sprintMode ? "Hold" : "Toggle");
+    else if (i == 4) snprintf(b, n, "%d commands", S.ncmds);
+    else if (i == 5) snprintf(b, n, "%s", S.gg);
+    else snprintf(b, n, "%.1fx", S.zoom);
 }
 
 static bool Card(const char* id, int i, ImVec2 size) {
@@ -244,8 +494,7 @@ static bool Card(const char* id, int i, ImVec2 size) {
     bool hov = ImGui::IsItemHovered();
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const float* A = Accent();
-    ImVec4 cardv = Mix(MENU_BG, A, hov && !soon ? 0.22f : 0.14f);
-    ImU32 card = ImGui::ColorConvertFloat4ToU32(cardv);
+    ImU32 card = ImGui::ColorConvertFloat4ToU32(Mix(MENU_BG, A, hov && !soon ? 0.22f : 0.14f));
     bool en = soon ? false : S.m[i].en;
     ImU32 border = C32(A, soon ? 0.25f : (en ? 1.0f : 0.45f));
     dl->AddRectFilled(p, ImVec2(p.x + size.x, p.y + size.y), card, 10);
@@ -254,21 +503,21 @@ static bool Card(const char* id, int i, ImVec2 size) {
     float fs = ImGui::GetFontSize();
     ImU32 titleCol = soon ? C32(A, 0.5f) : C32(TITLE_BLUE);
     ImU32 grey = ImGui::ColorConvertFloat4ToU32(ImVec4(0.62f, 0.60f, 0.78f, soon ? 0.6f : 1.f));
-    dl->AddText(f, fs * 1.45f, ImVec2(p.x + 14, p.y + 12), titleCol, soon ? "More soon" : MOD_NAME[i]);
-    dl->AddText(ImVec2(p.x + 14, p.y + 12 + fs * 1.45f + 4), grey, soon ? "Coming later" : MOD_DESC[i]);
-    ImVec2 b0(p.x + 14, p.y + 78), b1(p.x + size.x - 14, p.y + 78 + 44);
+    dl->AddText(f, fs * 1.4f, ImVec2(p.x + 14, p.y + 10), titleCol, soon ? "More soon" : MOD_NAME[i]);
+    dl->AddText(ImVec2(p.x + 14, p.y + 10 + fs * 1.4f + 3), grey, soon ? "Coming later" : MOD_DESC[i]);
+    ImVec2 b0(p.x + 14, p.y + 68), b1(p.x + size.x - 14, p.y + 68 + 34);
     dl->AddRectFilled(b0, b1, ImGui::ColorConvertFloat4ToU32(Mix(MENU_BG, A, soon ? 0.08f : 0.28f)), 8);
     if (!soon) {
-        char t[48], pv[64]; HudText(i, t, sizeof(t));
-        snprintf(pv, sizeof(pv), "Preview: %s", strchr(t, ':') ? strchr(t, ':') + 2 : t);
+        char t[48], pv[64]; PreviewStr(i, t, sizeof(t));
+        snprintf(pv, sizeof(pv), "Preview: %s", t);
         ImVec2 ts = ImGui::CalcTextSize(pv);
         dl->AddText(ImVec2((b0.x + b1.x - ts.x) / 2, (b0.y + b1.y - ts.y) / 2), IM_COL32(235, 230, 255, 255), pv);
-        dl->AddText(ImVec2(p.x + 14, p.y + size.y - 30), IM_COL32(235, 230, 255, 255), "Enabled");
+        dl->AddText(ImVec2(p.x + 14, p.y + size.y - 28), IM_COL32(235, 230, 255, 255), "Enabled");
         char tid[32]; snprintf(tid, sizeof(tid), "%s_t", id);
-        Toggle(tid, &S.m[i].en, ImVec2(p.x + size.x - 14 - 44, p.y + size.y - 34));
+        Toggle(tid, &S.m[i].en, ImVec2(p.x + size.x - 14 - 44, p.y + size.y - 32));
     } else {
         ImVec2 ts = ImGui::CalcTextSize("+");
-        dl->AddText(f, fs * 1.8f, ImVec2(p.x + (size.x - ts.x) / 2 - 2, p.y + size.y - 40), C32(A, 0.5f), "+");
+        dl->AddText(f, fs * 1.8f, ImVec2(p.x + (size.x - ts.x) / 2 - 2, p.y + size.y - 38), C32(A, 0.5f), "+");
     }
     return clicked;
 }
@@ -279,37 +528,45 @@ static void ResetPositions() {
     g_posDirty = true;
 }
 
+static void ToggleRow(const char* label, const char* id, bool* v, float col = 190.f) {
+    ImGui::AlignTextToFramePadding(); ImGui::Text("%s", label); ImGui::SameLine(col);
+    ImVec2 pp = ImGui::GetCursorScreenPos();
+    Toggle(id, v, ImVec2(pp.x, pp.y + 2));
+    ImGui::Dummy(ImVec2(44, 26));
+}
+
 static void MenuGrid() {
     ImGui::SetWindowFontScale(1.2f);
     ImGui::TextColored(V4(TITLE_BLUE), "Modules");
     ImGui::SetWindowFontScale(1.0f);
     float avail = ImGui::GetContentRegionAvail().x, gap = 12.f;
-    float cw = (avail - 3 * gap) / 4.f, ch = 170.f;
+    float cw = (avail - 3 * gap) / 4.f, ch = 140.f;
     ImVec2 o = ImGui::GetCursorScreenPos();
-    for (int i = 0; i < 4; i++) {
-        ImGui::SetCursorScreenPos(ImVec2(o.x + i * (cw + gap), o.y));
+    for (int i = 0; i < 8; i++) {
+        int row = i / 4, col = i % 4;
+        ImGui::SetCursorScreenPos(ImVec2(o.x + col * (cw + gap), o.y + row * (ch + gap)));
         ImGui::PushID(i);
         char id[16]; snprintf(id, sizeof(id), "card%d", i);
-        if (Card(id, i < NMOD ? i : -1, ImVec2(cw, ch))) g_page = i;
+        if (Card(id, i < NMOD ? i : -1, ImVec2(cw, ch))) { g_page = i; g_capId = 0; }
         ImGui::PopID();
     }
     ImGui::SetCursorScreenPos(o);
-    ImGui::Dummy(ImVec2(avail, ch));
+    ImGui::Dummy(ImVec2(avail, 2 * ch + gap));
     ImGui::TextDisabled("Click a card to open its settings. Drag the HUD boxes on screen to move them.");
 
-    // Theme panel
+    // Theme + general panels
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16, 12));
-    ImGui::BeginChild("theme", ImVec2(0, S.theme == 4 ? 140.f : 104.f), ImGuiChildFlags_AlwaysUseWindowPadding);
+    ImGui::BeginChild("theme", ImVec2(0, S.theme == 4 ? 130.f : 98.f), ImGuiChildFlags_AlwaysUseWindowPadding);
     ImGui::TextColored(V4(TITLE_BLUE), "Theme");
     float aw = ImGui::GetContentRegionAvail().x, tg = 10.f;
     float bw = (aw - 4 * tg) / 5.f;
     ImVec2 p0 = ImGui::GetCursorScreenPos();
     ImDrawList* dl = ImGui::GetWindowDrawList();
     for (int j = 0; j < 5; j++) {
-        ImVec2 a(p0.x + j * (bw + tg), p0.y), b(a.x + bw, a.y + 34);
+        ImVec2 a(p0.x + j * (bw + tg), p0.y), b(a.x + bw, a.y + 32);
         ImGui::SetCursorScreenPos(a);
         char id[16]; snprintf(id, sizeof(id), "th%d", j);
-        if (ImGui::InvisibleButton(id, ImVec2(bw, 34))) S.theme = j;
+        if (ImGui::InvisibleButton(id, ImVec2(bw, 32))) S.theme = j;
         if (j < 4) dl->AddRectFilled(a, b, C32(THEME_RGB[j]), 8);
         else {
             ImU32 cols[6] = {IM_COL32(255, 120, 120, 255), IM_COL32(255, 235, 120, 255), IM_COL32(120, 255, 140, 255),
@@ -323,25 +580,32 @@ static void MenuGrid() {
         if (S.theme == j) dl->AddRect(a, b, IM_COL32(255, 255, 255, 255), 8, 0, 2);
     }
     ImGui::SetCursorScreenPos(p0);
-    ImGui::Dummy(ImVec2(aw, 34));
+    ImGui::Dummy(ImVec2(aw, 32));
     if (S.theme == 4) {
         ImGui::SetNextItemWidth(220);
         ImGui::ColorEdit3("Custom accent", S.custom, ImGuiColorEditFlags_NoInputs);
     }
     ImGui::EndChild();
+
+    ImGui::BeginChild("general", ImVec2(0, 128.f), ImGuiChildFlags_AlwaysUseWindowPadding);
+    ImGui::TextColored(V4(TITLE_BLUE), "General");
+    ImGui::AlignTextToFramePadding(); ImGui::Text("Open menu key"); ImGui::SameLine(190); KeyButton("menukey", &S.menuKey);
+    ImGui::SameLine(); ImGui::TextDisabled("(Esc clears)");
+    ImGui::AlignTextToFramePadding(); ImGui::Text("Minecraft chat key"); ImGui::SameLine(190); KeyButton("chatkey", &S.chatKey);
+    ToggleRow("Keybinds only while playing", "gp", &S.gameplayOnly);
+    ImGui::EndChild();
     ImGui::PopStyleVar();
 
     ImGui::Spacing();
-    if (ImGui::Button("Reset All", ImVec2(150, 40))) { Settings d; S = d; g_posDirty = true; }
+    if (ImGui::Button("Reset All", ImVec2(150, 40))) { Settings d; S = d; g_posDirty = true; g_capId = 0; }
     ImGui::SameLine();
     if (ImGui::Button("Reset Pos", ImVec2(150, 40))) ResetPositions();
 }
 
-static void MenuModule(int i) {
-    static int sel = 0;  // 0 text, 1 background, 2 border
+// Back button, title and Enabled toggle. Returns false when Back was pressed.
+static bool Header(int i) {
     Mod& m = S.m[i];
-    const float* A = Accent();
-    if (ImGui::Button("< Back", ImVec2(100, 32))) { g_page = -1; return; }
+    if (ImGui::Button("< Back", ImVec2(100, 32))) { g_page = -1; g_capId = 0; return false; }
     ImGui::SameLine();
     ImGui::SetWindowFontScale(1.3f);
     ImGui::TextColored(V4(TITLE_BLUE), "%s settings", MOD_NAME[i]);
@@ -351,12 +615,20 @@ static void MenuModule(int i) {
     ImGui::GetWindowDrawList()->AddText(ImVec2(right - 44 - 70, rowPos.y + 4), IM_COL32(235, 230, 255, 255), "Enabled");
     Toggle("en", &m.en, ImVec2(right - 44, rowPos.y + 2));
     ImGui::Spacing();
+    return true;
+}
+
+static void MenuModule(int i) {
+    static int sel = 0;  // 0 text, 1 background, 2 border
+    Mod& m = S.m[i];
+    if (!Header(i)) return;
 
     float avail = ImGui::GetContentRegionAvail().x;
     float lw = avail * 0.57f, ph = ImGui::GetContentRegionAvail().y - 4.f;
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16, 12));
     ImGui::BeginChild("left", ImVec2(lw, ph), ImGuiChildFlags_AlwaysUseWindowPadding);
     auto label = [](const char* t) { ImGui::AlignTextToFramePadding(); ImGui::Text("%s", t); ImGui::SameLine(130); ImGui::SetNextItemWidth(-1); };
+    ImGui::AlignTextToFramePadding(); ImGui::Text("Toggle key"); ImGui::SameLine(130); KeyButton("modkey", &m.key);
     label("Text scale"); ImGui::SliderFloat("##sc", &m.scale, 0.5f, 3.0f, "%.1fx");
     label("Translucency");
     { int pct = (int)(m.alpha * 100.f + 0.5f); if (ImGui::SliderInt("##al", &pct, 0, 100, "%d%%")) m.alpha = pct / 100.f; }
@@ -378,10 +650,8 @@ static void MenuModule(int i) {
         ImGui::PopID();
     }
     ImGui::Spacing();
-    ImGui::AlignTextToFramePadding(); ImGui::Text("Show background"); ImGui::SameLine(190);
-    { ImVec2 pp = ImGui::GetCursorScreenPos(); Toggle("sb", &m.showBg, ImVec2(pp.x, pp.y + 2)); ImGui::Dummy(ImVec2(44, 26)); }
-    ImGui::AlignTextToFramePadding(); ImGui::Text("Show border"); ImGui::SameLine(190);
-    { ImVec2 pp = ImGui::GetCursorScreenPos(); Toggle("sd", &m.showBd, ImVec2(pp.x, pp.y + 2)); ImGui::Dummy(ImVec2(44, 26)); }
+    ToggleRow("Show background", "sb", &m.showBg);
+    ToggleRow("Show border", "sd", &m.showBd);
     ImGui::EndChild();
 
     ImGui::SameLine();
@@ -425,25 +695,106 @@ static void MenuModule(int i) {
     ImGui::PopStyleVar();
 }
 
+static void BeginPanel() {
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16, 12));
+    ImGui::BeginChild("panel", ImVec2(0, ImGui::GetContentRegionAvail().y - 4.f), ImGuiChildFlags_AlwaysUseWindowPadding);
+}
+static void EndPanel() { ImGui::EndChild(); ImGui::PopStyleVar(); }
+
+static void MenuSprint() {
+    Mod& m = S.m[3];
+    if (!Header(3)) return;
+    BeginPanel();
+    ImGui::AlignTextToFramePadding(); ImGui::Text("Mode"); ImGui::SameLine(210);
+    ImGui::RadioButton("Toggle (press once on, again off)", &S.sprintMode, 0);
+    ImGui::SameLine(); ImGui::RadioButton("Hold (sprint while held)", &S.sprintMode, 1);
+    ImGui::AlignTextToFramePadding(); ImGui::Text("Kuro sprint key"); ImGui::SameLine(210); KeyButton("sprintkey", &m.key);
+    ImGui::AlignTextToFramePadding(); ImGui::Text("Minecraft sprint key"); ImGui::SameLine(210); KeyButton("gamesprint", &S.sprintGameKey);
+    ImGui::AlignTextToFramePadding(); ImGui::Text("Minecraft forward key"); ImGui::SameLine(210); KeyButton("fwd", &S.fwdKey);
+    ToggleRow("Show status box", "ss", &m.showStatus, 210.f);
+    ImGui::Spacing();
+    ImGui::TextDisabled("While sprint is on and you hold forward, Kuro holds your Minecraft sprint key for you.");
+    ImGui::TextDisabled("Minecraft sprint key must match Minecraft's own setting (default: Left Ctrl).");
+    EndPanel();
+}
+
+static void MenuCommands() {
+    if (!Header(4)) return;
+    BeginPanel();
+    ImGui::TextDisabled("Press a key in the game and Kuro opens chat, types the command and sends it.");
+    ImGui::Spacing();
+    int del = -1;
+    for (int i = 0; i < S.ncmds; i++) {
+        ImGui::PushID(i);
+        ImGui::SetNextItemWidth(300);
+        ImGui::InputText("##txt", S.cmds[i].text, sizeof(S.cmds[i].text));
+        ImGui::SameLine(); KeyButton("ck", &S.cmds[i].key, 110);
+        ImGui::SameLine(); if (ImGui::Button("X", ImVec2(28, 26))) del = i;
+        ImGui::PopID();
+    }
+    if (del >= 0) {
+        for (int i = del; i + 1 < S.ncmds; i++) S.cmds[i] = S.cmds[i + 1];
+        S.cmds[S.ncmds - 1] = CmdEntry(); S.ncmds--;
+    }
+    if (S.ncmds < MAXCMD) {
+        if (ImGui::Button("+ Add command", ImVec2(150, 30))) { S.cmds[S.ncmds] = CmdEntry(); strcpy(S.cmds[S.ncmds].text, "/"); S.ncmds++; }
+    }
+    ImGui::Spacing();
+    ImGui::AlignTextToFramePadding(); ImGui::Text("Wait after opening chat"); ImGui::SameLine(210);
+    ImGui::SetNextItemWidth(200); ImGui::SliderInt("##dl", &S.cmdDelay, 50, 600, "%d ms");
+    ImGui::TextDisabled("Keys only work while playing. Chat key is set in General (default T).");
+    EndPanel();
+}
+
+static void MenuGG() {
+    if (!Header(5)) return;
+    BeginPanel();
+    ImGui::AlignTextToFramePadding(); ImGui::Text("Word"); ImGui::SameLine(150);
+    ImGui::SetNextItemWidth(220); ImGui::InputText("##gg", S.gg, sizeof(S.gg));
+    ImGui::AlignTextToFramePadding(); ImGui::Text("Key"); ImGui::SameLine(150); KeyButton("ggkey", &S.m[5].key);
+    ImGui::Spacing();
+    ImGui::TextDisabled("Press the key and Kuro sends the word in chat.");
+    ImGui::TextDisabled("Automatic send at match end is not available yet (Kuro cannot read the game chat).");
+    EndPanel();
+}
+
+static void MenuZoom() {
+    if (!Header(6)) return;
+    BeginPanel();
+    ImGui::AlignTextToFramePadding(); ImGui::Text("Hold key"); ImGui::SameLine(150); KeyButton("zoomkey", &S.m[6].key);
+    ImGui::AlignTextToFramePadding(); ImGui::Text("Zoom amount"); ImGui::SameLine(150);
+    ImGui::SetNextItemWidth(260); ImGui::SliderFloat("##zm", &S.zoom, 1.5f, 8.0f, "%.1fx");
+    ImGui::Spacing();
+    ImGui::TextDisabled("Digital zoom: Kuro enlarges the centre of the screen while you hold the key.");
+    ImGui::TextDisabled("The picture gets softer at high zoom. It does not change the game's FOV.");
+    EndPanel();
+}
+
 static void DrawMenu(ImVec2 disp) {
     ApplyTheme();
-    float w = fminf(900.f, disp.x - 40.f), h = fminf(640.f, disp.y - 40.f);
+    float w = fminf(900.f, disp.x - 40.f), h = fminf(720.f, disp.y - 40.f);
     ImGui::SetNextWindowSize(ImVec2(w, h), ImGuiCond_Always);
     ImGui::SetNextWindowPos(ImVec2((disp.x - w) / 2, (disp.y - h) / 2), ImGuiCond_FirstUseEver);
     ImGui::Begin("KURO CLIENT", nullptr, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings);
     {
-        const char* hint = "Right Shift to close";
+        char hint[64]; snprintf(hint, sizeof(hint), "%s to close", KeyName(S.menuKey));
         ImVec2 wp = ImGui::GetWindowPos();
         ImVec2 ts = ImGui::CalcTextSize(hint);
         ImGui::GetWindowDrawList()->AddText(ImVec2(wp.x + w - ts.x - 16, wp.y + 5), IM_COL32(170, 160, 210, 255), hint);
     }
-    if (g_page < 0 || g_page >= NMOD) MenuGrid(); else MenuModule(g_page);
+    if (g_page < 0 || g_page >= NMOD) MenuGrid();
+    else if (g_page < NHUD) MenuModule(g_page);
+    else if (g_page == 3) MenuSprint();
+    else if (g_page == 4) MenuCommands();
+    else if (g_page == 5) MenuGG();
+    else MenuZoom();
     ImGui::End();
 }
 
 static void DrawHud(int i) {
     Mod& m = S.m[i];
     if (!m.en) return;
+    if (i == 3 && !m.showStatus) return;
     char t[48]; HudText(i, t, sizeof(t));
     ImGuiWindowFlags fl = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
         ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
@@ -466,6 +817,43 @@ static void DrawHud(int i) {
     ImGui::PopStyleVar(3);
 }
 
+static void OpenMenu() {
+    g_menu = true;
+    if (oClipCursor) oClipCursor(nullptr); else ClipCursor(nullptr);
+}
+static void CloseMenu() {
+    g_menu = false; g_capId = 0;
+    SaveSettings();
+}
+
+// Keybinds: menu key, module toggle keys, sprint, commands, gg.
+static void HandleKeys(ImGuiIO& io, bool focus, bool hidden) {
+    bool ctrl = g_cur[VK_LCONTROL] || g_cur[VK_RCONTROL];
+    bool busy = g_sending.load() || g_capId != 0 || io.WantTextInput;
+    if (!busy && focus && Pressed(S.menuKey)) {
+        if (g_menu) CloseMenu();
+        else if (hidden || !S.gameplayOnly || ctrl) OpenMenu();
+    }
+    bool gameplay = focus && !g_menu && (!S.gameplayOnly || hidden) && !g_sending.load() && g_capId == 0;
+
+    if (gameplay) {
+        for (int i = 0; i < NHUD; i++) if (Pressed(S.m[i].key)) S.m[i].en = !S.m[i].en;
+        if (S.m[5].en && Pressed(S.m[5].key)) QueueSend(S.gg);
+        if (S.m[4].en) for (int i = 0; i < S.ncmds; i++) if (Pressed(S.cmds[i].key)) { QueueSend(S.cmds[i].text); break; }
+    }
+
+    // Sprint
+    static bool injected = false;
+    Mod& sp = S.m[3];
+    if (sp.en && gameplay) {
+        if (S.sprintMode == 0) { if (Pressed(sp.key)) g_sprintOn = !g_sprintOn; }
+        else g_sprintOn = Down(sp.key);
+    }
+    if (!sp.en) g_sprintOn = false;
+    bool want = sp.en && gameplay && g_sprintOn && Down(S.fwdKey);
+    if (want != injected) { SendKey(S.sprintGameKey, want); injected = want; }
+}
+
 static HRESULT __stdcall hkPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
     static bool failed = false;
     if (!g_init && !failed) {
@@ -481,7 +869,8 @@ static HRESULT __stdcall hkPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
             if (g_hwnd) g_oldWndProc = (WNDPROC)SetWindowLongPtrW(g_hwnd, GWLP_WNDPROC, (LONG_PTR)KuroWndProc);
             g_init = true;
             CreateThread(nullptr, 0, PingThread, nullptr, 0, nullptr);
-            LogLine("kuro: DX11 overlay ready");
+            std::string sp = "kuro: DX11 overlay ready, settings file: " + SettingsPath();
+            LogLine(sp.c_str());
         } else {
             failed = true;
             LogLine("kuro: swapchain is not DX11 (game may be using DX12). Overlay disabled.");
@@ -494,8 +883,9 @@ static HRESULT __stdcall hkPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
         g_frames.push_back(now);
         Trim(g_frames, now);
 
-        bool l = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-        bool r = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+        memcpy(g_prev, g_cur, sizeof(g_cur));
+        for (int k = 1; k < 255; k++) g_cur[k] = (GetAsyncKeyState(k) & 0x8000) != 0;
+        bool l = g_cur[VK_LBUTTON], r = g_cur[VK_RBUTTON];
         if (l && !g_lDown) g_lmb.push_back(now);
         if (r && !g_rDown) g_rmb.push_back(now);
         g_lDown = l; g_rDown = r;
@@ -507,9 +897,10 @@ static HRESULT __stdcall hkPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
         io.DisplaySize = ImVec2((float)d.BufferDesc.Width, (float)d.BufferDesc.Height);
         io.DeltaTime = dt > 0.0001f ? dt : 0.0001f;
 
-        bool rs = (GetAsyncKeyState(VK_RSHIFT) & 0x8000) != 0;
-        if (rs && !g_rshiftDown) { g_menu = !g_menu; if (!g_menu) SaveSettings(); }
-        g_rshiftDown = rs;
+        bool focus = GetForegroundWindow() == g_hwnd;
+        bool hidden = CursorHidden();
+        HandleKeys(io, focus, hidden);
+        bool gameplay = focus && !g_menu && (!S.gameplayOnly || hidden);
 
         io.MouseDrawCursor = g_menu;
         if (g_menu && g_hwnd) {
@@ -518,15 +909,27 @@ static HRESULT __stdcall hkPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
                 io.AddMousePosEvent(pt.x * (float)d.BufferDesc.Width / rc.right, pt.y * (float)d.BufferDesc.Height / rc.bottom);
             io.AddMouseButtonEvent(0, l);
             io.AddMouseButtonEvent(1, r);
+            if (g_capId == 0) FeedKeys(io);
         } else {
             io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
             io.AddMouseButtonEvent(0, false);
             io.AddMouseButtonEvent(1, false);
         }
 
+        bool zooming = S.m[6].en && gameplay && Down(S.m[6].key) && S.m[6].key != 0;
+        bool zoomReady = zooming && UpdateZoomCopy(sc);
+
         ImGui_ImplDX11_NewFrame();
         ImGui::NewFrame();
-        for (int i = 0; i < NMOD; i++) DrawHud(i);
+        if (zoomReady) {
+            float f = S.zoom < 1.01f ? 1.01f : S.zoom;
+            float u0 = 0.5f - 0.5f / f, u1 = 0.5f + 0.5f / f;
+            ImDrawList* bg = ImGui::GetBackgroundDrawList();
+            bg->AddCallback(ZoomOpaqueCB, nullptr);
+            bg->AddImage((ImTextureID)g_zoomSrv, ImVec2(0, 0), io.DisplaySize, ImVec2(u0, u0), ImVec2(u1, u1));
+            bg->AddCallback(ImDrawCallback_ResetRenderState, nullptr);
+        }
+        for (int i = 0; i <= 3; i++) DrawHud(i);
         g_posDirty = false;
         if (g_menu) DrawMenu(io.DisplaySize);
         ImGui::Render();
@@ -568,6 +971,14 @@ static DWORD WINAPI Init(LPVOID) {
     if (MH_CreateHook(present, (void*)hkPresent, (void**)&oPresent) != MH_OK ||
         MH_EnableHook(present) != MH_OK) { LogLine("kuro: hook failed"); return 0; }
     LogLine("kuro: Present hooked");
+    // Cursor hooks (optional: if they fail the menu still works from pause / chat screens).
+    if (MH_CreateHookApi(L"user32", "SetCursorPos", (void*)hkSetCursorPos, (void**)&oSetCursorPos) == MH_OK &&
+        MH_CreateHookApi(L"user32", "ClipCursor", (void*)hkClipCursor, (void**)&oClipCursor) == MH_OK) {
+        MH_EnableHook(MH_ALL_HOOKS);
+        LogLine("kuro: cursor hooks ready");
+    } else {
+        LogLine("kuro: cursor hooks failed");
+    }
     return 0;
 }
 
