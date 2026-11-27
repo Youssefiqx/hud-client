@@ -168,7 +168,7 @@ static DWORD WINAPI LaunchThread(LPVOID) {
         Sleep(7000);
     }
     if (HasModule(pid, L"hud.dll")) {
-        Status(L"Kuro is already running in this game.");
+        Status(L"Kuro is already loaded in this game. After an update, close Minecraft completely and press Launch again.");
         PostMessageW(g_wnd, WM_DONE, 0, 0);
         return 0;
     }
@@ -271,7 +271,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         SelectObject(dc, g_fontSmall);
         SetTextColor(dc, C_GREY);
         RECT t2 = {0, 56, 440, 80};
-        DrawTextW(dc, L"Minecraft Bedrock", -1, &t2, DT_CENTER | DT_SINGLELINE);
+        DrawTextW(dc, L"Minecraft Bedrock  -  launcher v5.4", -1, &t2, DT_CENTER | DT_SINGLELINE);
         EndPaint(h, &ps);
         return 0;
     }
