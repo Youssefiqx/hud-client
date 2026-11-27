@@ -1,13 +1,7 @@
-// HUD overlay (FPS / CPS / Ping) for Minecraft Bedrock on Windows.
+// Kuro Client: HUD (FPS / CPS / Ping) with a module-card menu for Minecraft Bedrock on Windows.
 // Hooks IDXGISwapChain::Present, so it does not depend on game version offsets.
-//
-// This build carries the Stage 0b cape probe: read-only diagnostics that find
-// the game's classes through RTTI (version independent), locate the live
-// LocalPlayer / Level / ClientInstance instances, verify Level by calling the
-// one signature that still matches (getRuntimeActorList), then log the player
-// map and the skin fields. It changes nothing in the game. Every guessed read
-// is guarded so a wrong guess cannot crash the game.
-// Results are written to Desktop\cape_probe.txt (fallbacks: user profile, TEMP).
+// Display only. No game memory is read or written.
+#define _CRT_SECURE_NO_WARNINGS
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <winsock2.h>
@@ -17,27 +11,17 @@
 #include <dxgi.h>
 #include <iphlpapi.h>
 #include <icmpapi.h>
-#include <winver.h>
+#include <cfloat>
+#include <cmath>
 #include <deque>
 #include <string>
-#include <vector>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
-#include <cstdarg>
 #include <cstring>
 #include "MinHook.h"
 #include "imgui.h"
 #include "imgui_impl_dx11.h"
-
-#pragma comment(lib, "version.lib")
-
-#ifndef _MSC_VER
-// Local cross-compile smoke test only: clang's GNU Windows target has no SEH.
-// The shipped build is MSVC, where the real __try/__except guards apply.
-#define __try if (true)
-#define __except(...) else
-#endif
 
 // Host used for the ping number. Change it and rebuild if you play elsewhere.
 static const char* PING_HOST = "play.cubecraft.net";
@@ -50,7 +34,6 @@ static ID3D11DeviceContext* g_ctx = nullptr;
 static ID3D11RenderTargetView* g_rtv = nullptr;
 static std::atomic<int> g_ping{-1};
 static std::atomic<bool> g_run{true};
-static HMODULE g_self = nullptr;
 
 using Clock = std::chrono::steady_clock;
 static Clock::time_point g_last;
@@ -60,9 +43,8 @@ static bool g_lDown = false, g_rDown = false;
 static void LogLine(const char* s) {
     char path[MAX_PATH];
     if (!GetTempPathA(MAX_PATH, path)) return;
-    strcat_s(path, "hud_log.txt");
-    FILE* f = nullptr;
-    fopen_s(&f, path, "a");
+    strcat(path, "hud_log.txt");
+    FILE* f = fopen(path, "a");
     if (f) { fprintf(f, "%s\n", s); fclose(f); }
 }
 
@@ -104,6 +86,386 @@ static void MakeRtv(IDXGISwapChain* sc) {
     }
 }
 
+// ======================= Kuro Client settings =======================
+static const int NMOD = 3;
+static const char* MOD_NAME[NMOD] = {"FPS", "CPS", "Ping"};
+static const char* MOD_DESC[NMOD] = {"Shows frames per second", "Clicks per second", "Server latency"};
+
+struct Mod {
+    bool en = true;
+    float scale = 1.0f, alpha = 0.75f, rounding = 8.0f, border = 2.0f;
+    float text[3] = {0.922f, 0.902f, 1.0f};   // #EBE6FF
+    float bg[3] = {0.133f, 0.102f, 0.243f};   // #221A3E
+    float bd[3] = {0.620f, 0.549f, 1.0f};     // #9E8CFF
+    bool showBg = true, showBd = true;
+    float x = 10, y = 10;
+};
+struct Settings {
+    Mod m[NMOD];
+    int theme = 0;                              // 0 Ice Purple, 1 Frost, 2 Violet, 3 Rose, 4 Custom
+    float custom[3] = {0.62f, 0.55f, 1.0f};
+    Settings() { m[0].y = 10; m[1].y = 50; m[2].y = 90; }
+};
+static Settings S;
+static bool g_menu = false, g_rshiftDown = false;
+static int g_page = -1;          // -1 = module grid, else module index
+static bool g_posDirty = false;  // force HUD positions to be re-applied
+static HWND g_hwnd = nullptr;
+static WNDPROC g_oldWndProc = nullptr;
+
+static const char* THEME_NAME[5] = {"Ice Purple", "Frost", "Violet", "Rose", "Custom"};
+static const float THEME_RGB[4][3] = {
+    {0.62f, 0.55f, 1.00f}, {0.59f, 0.82f, 1.00f}, {0.73f, 0.40f, 1.00f}, {1.00f, 0.54f, 0.77f}};
+static const float* Accent() { return S.theme >= 0 && S.theme < 4 ? THEME_RGB[S.theme] : S.custom; }
+
+static std::string SettingsPath() {
+    char p[MAX_PATH];
+    if (!GetTempPathA(MAX_PATH, p)) return "";
+    return std::string(p) + "kuro_settings.txt";
+}
+static void SaveSettings() {
+    std::string p = SettingsPath(); if (p.empty()) return;
+    FILE* f = fopen(p.c_str(), "w"); if (!f) return;
+    fprintf(f, "theme %d %f %f %f\n", S.theme, S.custom[0], S.custom[1], S.custom[2]);
+    for (int i = 0; i < NMOD; i++) {
+        const Mod& m = S.m[i];
+        fprintf(f, "mod %d %d %f %f %f %f %d %d %f %f %f %f %f %f %f %f %f %f %f\n", i, m.en, m.scale, m.alpha, m.rounding,
+            m.border, m.showBg, m.showBd, m.x, m.y, m.text[0], m.text[1], m.text[2], m.bg[0], m.bg[1], m.bg[2],
+            m.bd[0], m.bd[1], m.bd[2]);
+    }
+    fclose(f);
+}
+static float Clamp(float v, float a, float b) { return v < a ? a : (v > b ? b : v); }
+static void LoadSettings() {
+    std::string p = SettingsPath(); if (p.empty()) return;
+    FILE* f = fopen(p.c_str(), "r"); if (!f) return;
+    Settings t; char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        int th; float a, b, c;
+        if (sscanf(line, "theme %d %f %f %f", &th, &a, &b, &c) == 4) {
+            if (th >= 0 && th <= 4) t.theme = th;
+            t.custom[0] = Clamp(a, 0, 1); t.custom[1] = Clamp(b, 0, 1); t.custom[2] = Clamp(c, 0, 1);
+            continue;
+        }
+        int i, en, sb, sd; Mod m;
+        if (sscanf(line, "mod %d %d %f %f %f %f %d %d %f %f %f %f %f %f %f %f %f %f %f", &i, &en, &m.scale, &m.alpha,
+                &m.rounding, &m.border, &sb, &sd, &m.x, &m.y, &m.text[0], &m.text[1], &m.text[2], &m.bg[0], &m.bg[1],
+                &m.bg[2], &m.bd[0], &m.bd[1], &m.bd[2]) == 19 && i >= 0 && i < NMOD) {
+            m.en = en != 0; m.showBg = sb != 0; m.showBd = sd != 0;
+            m.scale = Clamp(m.scale, 0.5f, 3.f); m.alpha = Clamp(m.alpha, 0, 1);
+            m.rounding = Clamp(m.rounding, 0, 20); m.border = Clamp(m.border, 0, 6);
+            m.x = Clamp(m.x, 0, 8000); m.y = Clamp(m.y, 0, 8000);
+            for (int k = 0; k < 3; k++) { m.text[k] = Clamp(m.text[k], 0, 1); m.bg[k] = Clamp(m.bg[k], 0, 1); m.bd[k] = Clamp(m.bd[k], 0, 1); }
+            t.m[i] = m;
+        }
+    }
+    fclose(f);
+    S = t;
+}
+
+// While the menu is open and the mouse is over it, keep mouse clicks away from the game.
+static LRESULT CALLBACK KuroWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (g_menu && g_init && ImGui::GetCurrentContext() && ImGui::GetIO().WantCaptureMouse) {
+        switch (m) {
+        case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
+        case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_RBUTTONDBLCLK:
+        case WM_MOUSEWHEEL:
+            return 0;
+        }
+    }
+    return CallWindowProcW(g_oldWndProc, h, m, w, l);
+}
+
+// ======================= helpers =======================
+static ImU32 C32(const float* c, float a = 1.f) { return ImGui::ColorConvertFloat4ToU32(ImVec4(c[0], c[1], c[2], a)); }
+static ImVec4 V4(const float* c, float a = 1.f) { return ImVec4(c[0], c[1], c[2], a); }
+static ImVec4 Mix(const float* a, const float* b, float t) {
+    return ImVec4(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, 1.f);
+}
+static const float MENU_BG[3] = {0.07f, 0.06f, 0.13f};
+static const float TITLE_BLUE[3] = {0.75f, 0.88f, 1.0f};
+
+static void ApplyTheme() {
+    ImGuiStyle& st = ImGui::GetStyle();
+    st.WindowRounding = 12; st.FrameRounding = 6; st.GrabRounding = 6; st.ChildRounding = 10; st.PopupRounding = 6;
+    st.WindowBorderSize = 1; st.FrameBorderSize = 0; st.ChildBorderSize = 0;
+    st.WindowPadding = ImVec2(16, 12); st.ItemSpacing = ImVec2(10, 8); st.GrabMinSize = 14;
+    const float* A = Accent(); const float* B = MENU_BG;
+    ImVec4* c = st.Colors;
+    c[ImGuiCol_Text] = ImVec4(0.93f, 0.91f, 1.0f, 1.0f);
+    c[ImGuiCol_TextDisabled] = ImVec4(0.60f, 0.58f, 0.75f, 1.0f);
+    c[ImGuiCol_WindowBg] = V4(B, 0.97f);
+    c[ImGuiCol_ChildBg] = Mix(B, A, 0.14f);
+    c[ImGuiCol_Border] = V4(A, 0.85f);
+    c[ImGuiCol_TitleBg] = Mix(B, A, 0.28f);
+    c[ImGuiCol_TitleBgActive] = Mix(B, A, 0.28f);
+    c[ImGuiCol_TitleBgCollapsed] = Mix(B, A, 0.28f);
+    c[ImGuiCol_FrameBg] = Mix(B, A, 0.22f);
+    c[ImGuiCol_FrameBgHovered] = Mix(B, A, 0.32f);
+    c[ImGuiCol_FrameBgActive] = Mix(B, A, 0.42f);
+    c[ImGuiCol_CheckMark] = V4(A);
+    c[ImGuiCol_SliderGrab] = ImVec4(1, 1, 1, 1);
+    c[ImGuiCol_SliderGrabActive] = ImVec4(0.9f, 0.9f, 1, 1);
+    c[ImGuiCol_Button] = Mix(B, A, 0.30f);
+    c[ImGuiCol_ButtonHovered] = Mix(B, A, 0.50f);
+    c[ImGuiCol_ButtonActive] = V4(A);
+    c[ImGuiCol_Separator] = V4(A, 0.35f);
+    c[ImGuiCol_ScrollbarBg] = V4(B, 0.0f);
+}
+
+// Pill toggle drawn at an absolute screen position. Returns true when clicked.
+static bool Toggle(const char* id, bool* v, ImVec2 pos) {
+    ImVec2 saved = ImGui::GetCursorScreenPos();
+    ImGui::SetCursorScreenPos(pos);
+    ImGui::InvisibleButton(id, ImVec2(44, 22));
+    bool clicked = ImGui::IsItemClicked(0);
+    if (clicked) *v = !*v;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float* A = Accent();
+    ImU32 bg = *v ? C32(A) : ImGui::ColorConvertFloat4ToU32(ImVec4(0.30f, 0.27f, 0.42f, 1));
+    dl->AddRectFilled(pos, ImVec2(pos.x + 44, pos.y + 22), bg, 11);
+    float kx = *v ? pos.x + 44 - 11 : pos.x + 11;
+    dl->AddCircleFilled(ImVec2(kx, pos.y + 11), 8, IM_COL32(255, 255, 255, 255));
+    ImGui::SetCursorScreenPos(saved);
+    return clicked;
+}
+
+static void HudText(int i, char* buf, size_t n) {
+    if (i == 0) snprintf(buf, n, "FPS: %d", (int)g_frames.size());
+    else if (i == 1) snprintf(buf, n, "CPS: %d | %d", (int)g_lmb.size(), (int)g_rmb.size());
+    else { int p = g_ping.load(); if (p >= 0) snprintf(buf, n, "Ping: %d ms", p); else snprintf(buf, n, "Ping: --"); }
+}
+
+static bool Card(const char* id, int i, ImVec2 size) {
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    bool soon = (i < 0);
+    ImGui::SetNextItemAllowOverlap();
+    bool clicked = ImGui::InvisibleButton(id, size) && !soon;
+    bool hov = ImGui::IsItemHovered();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float* A = Accent();
+    ImVec4 cardv = Mix(MENU_BG, A, hov && !soon ? 0.22f : 0.14f);
+    ImU32 card = ImGui::ColorConvertFloat4ToU32(cardv);
+    bool en = soon ? false : S.m[i].en;
+    ImU32 border = C32(A, soon ? 0.25f : (en ? 1.0f : 0.45f));
+    dl->AddRectFilled(p, ImVec2(p.x + size.x, p.y + size.y), card, 10);
+    dl->AddRect(p, ImVec2(p.x + size.x, p.y + size.y), border, 10, 0, 2);
+    ImFont* f = ImGui::GetFont();
+    float fs = ImGui::GetFontSize();
+    ImU32 titleCol = soon ? C32(A, 0.5f) : C32(TITLE_BLUE);
+    ImU32 grey = ImGui::ColorConvertFloat4ToU32(ImVec4(0.62f, 0.60f, 0.78f, soon ? 0.6f : 1.f));
+    dl->AddText(f, fs * 1.45f, ImVec2(p.x + 14, p.y + 12), titleCol, soon ? "More soon" : MOD_NAME[i]);
+    dl->AddText(ImVec2(p.x + 14, p.y + 12 + fs * 1.45f + 4), grey, soon ? "Coming later" : MOD_DESC[i]);
+    ImVec2 b0(p.x + 14, p.y + 78), b1(p.x + size.x - 14, p.y + 78 + 44);
+    dl->AddRectFilled(b0, b1, ImGui::ColorConvertFloat4ToU32(Mix(MENU_BG, A, soon ? 0.08f : 0.28f)), 8);
+    if (!soon) {
+        char t[48], pv[64]; HudText(i, t, sizeof(t));
+        snprintf(pv, sizeof(pv), "Preview: %s", strchr(t, ':') ? strchr(t, ':') + 2 : t);
+        ImVec2 ts = ImGui::CalcTextSize(pv);
+        dl->AddText(ImVec2((b0.x + b1.x - ts.x) / 2, (b0.y + b1.y - ts.y) / 2), IM_COL32(235, 230, 255, 255), pv);
+        dl->AddText(ImVec2(p.x + 14, p.y + size.y - 30), IM_COL32(235, 230, 255, 255), "Enabled");
+        char tid[32]; snprintf(tid, sizeof(tid), "%s_t", id);
+        Toggle(tid, &S.m[i].en, ImVec2(p.x + size.x - 14 - 44, p.y + size.y - 34));
+    } else {
+        ImVec2 ts = ImGui::CalcTextSize("+");
+        dl->AddText(f, fs * 1.8f, ImVec2(p.x + (size.x - ts.x) / 2 - 2, p.y + size.y - 40), C32(A, 0.5f), "+");
+    }
+    return clicked;
+}
+
+static void ResetPositions() {
+    Settings d;
+    for (int i = 0; i < NMOD; i++) { S.m[i].x = d.m[i].x; S.m[i].y = d.m[i].y; }
+    g_posDirty = true;
+}
+
+static void MenuGrid() {
+    ImGui::SetWindowFontScale(1.2f);
+    ImGui::TextColored(V4(TITLE_BLUE), "Modules");
+    ImGui::SetWindowFontScale(1.0f);
+    float avail = ImGui::GetContentRegionAvail().x, gap = 12.f;
+    float cw = (avail - 3 * gap) / 4.f, ch = 170.f;
+    ImVec2 o = ImGui::GetCursorScreenPos();
+    for (int i = 0; i < 4; i++) {
+        ImGui::SetCursorScreenPos(ImVec2(o.x + i * (cw + gap), o.y));
+        ImGui::PushID(i);
+        char id[16]; snprintf(id, sizeof(id), "card%d", i);
+        if (Card(id, i < NMOD ? i : -1, ImVec2(cw, ch))) g_page = i;
+        ImGui::PopID();
+    }
+    ImGui::SetCursorScreenPos(o);
+    ImGui::Dummy(ImVec2(avail, ch));
+    ImGui::TextDisabled("Click a card to open its settings. Drag the HUD boxes on screen to move them.");
+
+    // Theme panel
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16, 12));
+    ImGui::BeginChild("theme", ImVec2(0, S.theme == 4 ? 140.f : 104.f), ImGuiChildFlags_AlwaysUseWindowPadding);
+    ImGui::TextColored(V4(TITLE_BLUE), "Theme");
+    float aw = ImGui::GetContentRegionAvail().x, tg = 10.f;
+    float bw = (aw - 4 * tg) / 5.f;
+    ImVec2 p0 = ImGui::GetCursorScreenPos();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    for (int j = 0; j < 5; j++) {
+        ImVec2 a(p0.x + j * (bw + tg), p0.y), b(a.x + bw, a.y + 34);
+        ImGui::SetCursorScreenPos(a);
+        char id[16]; snprintf(id, sizeof(id), "th%d", j);
+        if (ImGui::InvisibleButton(id, ImVec2(bw, 34))) S.theme = j;
+        if (j < 4) dl->AddRectFilled(a, b, C32(THEME_RGB[j]), 8);
+        else {
+            ImU32 cols[6] = {IM_COL32(255, 120, 120, 255), IM_COL32(255, 235, 120, 255), IM_COL32(120, 255, 140, 255),
+                IM_COL32(120, 235, 255, 255), IM_COL32(150, 130, 255, 255), IM_COL32(255, 120, 220, 255)};
+            float sw = bw / 5.f;
+            for (int k = 0; k < 5; k++)
+                dl->AddRectFilledMultiColor(ImVec2(a.x + k * sw, a.y), ImVec2(a.x + (k + 1) * sw, b.y), cols[k], cols[k + 1], cols[k + 1], cols[k]);
+        }
+        ImVec2 ts = ImGui::CalcTextSize(THEME_NAME[j]);
+        dl->AddText(ImVec2((a.x + b.x - ts.x) / 2, (a.y + b.y - ts.y) / 2), IM_COL32(20, 14, 40, 255), THEME_NAME[j]);
+        if (S.theme == j) dl->AddRect(a, b, IM_COL32(255, 255, 255, 255), 8, 0, 2);
+    }
+    ImGui::SetCursorScreenPos(p0);
+    ImGui::Dummy(ImVec2(aw, 34));
+    if (S.theme == 4) {
+        ImGui::SetNextItemWidth(220);
+        ImGui::ColorEdit3("Custom accent", S.custom, ImGuiColorEditFlags_NoInputs);
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+
+    ImGui::Spacing();
+    if (ImGui::Button("Reset All", ImVec2(150, 40))) { Settings d; S = d; g_posDirty = true; }
+    ImGui::SameLine();
+    if (ImGui::Button("Reset Pos", ImVec2(150, 40))) ResetPositions();
+}
+
+static void MenuModule(int i) {
+    static int sel = 0;  // 0 text, 1 background, 2 border
+    Mod& m = S.m[i];
+    const float* A = Accent();
+    if (ImGui::Button("< Back", ImVec2(100, 32))) { g_page = -1; return; }
+    ImGui::SameLine();
+    ImGui::SetWindowFontScale(1.3f);
+    ImGui::TextColored(V4(TITLE_BLUE), "%s settings", MOD_NAME[i]);
+    ImGui::SetWindowFontScale(1.0f);
+    float right = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
+    ImVec2 rowPos = ImGui::GetItemRectMin();
+    ImGui::GetWindowDrawList()->AddText(ImVec2(right - 44 - 70, rowPos.y + 4), IM_COL32(235, 230, 255, 255), "Enabled");
+    Toggle("en", &m.en, ImVec2(right - 44, rowPos.y + 2));
+    ImGui::Spacing();
+
+    float avail = ImGui::GetContentRegionAvail().x;
+    float lw = avail * 0.57f, ph = ImGui::GetContentRegionAvail().y - 4.f;
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16, 12));
+    ImGui::BeginChild("left", ImVec2(lw, ph), ImGuiChildFlags_AlwaysUseWindowPadding);
+    auto label = [](const char* t) { ImGui::AlignTextToFramePadding(); ImGui::Text("%s", t); ImGui::SameLine(130); ImGui::SetNextItemWidth(-1); };
+    label("Text scale"); ImGui::SliderFloat("##sc", &m.scale, 0.5f, 3.0f, "%.1fx");
+    label("Translucency");
+    { int pct = (int)(m.alpha * 100.f + 0.5f); if (ImGui::SliderInt("##al", &pct, 0, 100, "%d%%")) m.alpha = pct / 100.f; }
+    label("Rounding"); ImGui::SliderFloat("##ro", &m.rounding, 0.f, 20.f, "%.0f px");
+    label("Border width"); ImGui::SliderFloat("##bw", &m.border, 0.f, 6.f, "%.0f px");
+    ImGui::Spacing();
+    float* cols[3] = {m.text, m.bg, m.bd};
+    const char* names[3] = {"Text color", "Background", "Border color"};
+    for (int k = 0; k < 3; k++) {
+        ImGui::PushID(k);
+        ImGui::AlignTextToFramePadding(); ImGui::Text("%s", names[k]); ImGui::SameLine(130);
+        if (ImGui::ColorButton("##c", V4(cols[k]), ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoAlpha, ImVec2(50, 24))) sel = k;
+        if (sel == k) {
+            ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+            ImGui::GetWindowDrawList()->AddRect(a, b, IM_COL32(255, 255, 255, 255), 4, 0, 2);
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("#%02X%02X%02X", (int)(cols[k][0] * 255.f + 0.5f), (int)(cols[k][1] * 255.f + 0.5f), (int)(cols[k][2] * 255.f + 0.5f));
+        ImGui::PopID();
+    }
+    ImGui::Spacing();
+    ImGui::AlignTextToFramePadding(); ImGui::Text("Show background"); ImGui::SameLine(190);
+    { ImVec2 pp = ImGui::GetCursorScreenPos(); Toggle("sb", &m.showBg, ImVec2(pp.x, pp.y + 2)); ImGui::Dummy(ImVec2(44, 26)); }
+    ImGui::AlignTextToFramePadding(); ImGui::Text("Show border"); ImGui::SameLine(190);
+    { ImVec2 pp = ImGui::GetCursorScreenPos(); Toggle("sd", &m.showBd, ImVec2(pp.x, pp.y + 2)); ImGui::Dummy(ImVec2(44, 26)); }
+    ImGui::EndChild();
+
+    ImGui::SameLine();
+    ImGui::BeginChild("right", ImVec2(0, ph), ImGuiChildFlags_AlwaysUseWindowPadding);
+    ImGui::TextColored(V4(TITLE_BLUE), "Color picker: %s", names[sel]);
+    float* cur = cols[sel];
+    ImGui::SetNextItemWidth(190);
+    ImGui::ColorPicker3("##pick", cur, ImGuiColorEditFlags_NoSidePreview | ImGuiColorEditFlags_NoSmallPreview |
+        ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoLabel | ImGuiColorEditFlags_PickerHueBar);
+    ImGui::TextDisabled("Hex  #%02X%02X%02X", (int)(cur[0] * 255.f + 0.5f), (int)(cur[1] * 255.f + 0.5f), (int)(cur[2] * 255.f + 0.5f));
+    ImGui::Text("Presets");
+    {
+        const float presets[5][3] = {{0.62f, 0.55f, 1.f}, {0.59f, 0.82f, 1.f}, {0.73f, 0.40f, 1.f}, {1.f, 0.54f, 0.77f}, {1.f, 1.f, 1.f}};
+        ImVec2 p0 = ImGui::GetCursorScreenPos();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        for (int k = 0; k < 5; k++) {
+            ImVec2 a(p0.x + k * 36, p0.y);
+            ImGui::SetCursorScreenPos(a);
+            char id[16]; snprintf(id, sizeof(id), "pr%d", k);
+            if (ImGui::InvisibleButton(id, ImVec2(28, 28))) { cur[0] = presets[k][0]; cur[1] = presets[k][1]; cur[2] = presets[k][2]; }
+            dl->AddCircleFilled(ImVec2(a.x + 14, a.y + 14), 13, C32(presets[k]));
+        }
+        ImGui::SetCursorScreenPos(p0);
+        ImGui::Dummy(ImVec2(5 * 36, 30));
+    }
+    ImGui::Text("Preview");
+    {
+        char t[48]; HudText(i, t, sizeof(t));
+        ImFont* f = ImGui::GetFont();
+        float fs = ImGui::GetFontSize() * m.scale;
+        ImVec2 ts = f->CalcTextSizeA(fs, FLT_MAX, 0.f, t);
+        ImVec2 a = ImGui::GetCursorScreenPos();
+        ImVec2 b(a.x + ts.x + 24, a.y + ts.y + 16);
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        if (m.showBg) dl->AddRectFilled(a, b, C32(m.bg, m.alpha), m.rounding);
+        if (m.showBd && m.border > 0.f) dl->AddRect(a, b, C32(m.bd), m.rounding, 0, m.border);
+        dl->AddText(f, fs, ImVec2(a.x + 12, a.y + 8), C32(m.text), t);
+        ImGui::Dummy(ImVec2(b.x - a.x, b.y - a.y));
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+}
+
+static void DrawMenu(ImVec2 disp) {
+    ApplyTheme();
+    float w = fminf(900.f, disp.x - 40.f), h = fminf(640.f, disp.y - 40.f);
+    ImGui::SetNextWindowSize(ImVec2(w, h), ImGuiCond_Always);
+    ImGui::SetNextWindowPos(ImVec2((disp.x - w) / 2, (disp.y - h) / 2), ImGuiCond_FirstUseEver);
+    ImGui::Begin("KURO CLIENT", nullptr, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings);
+    {
+        const char* hint = "Right Shift to close";
+        ImVec2 wp = ImGui::GetWindowPos();
+        ImVec2 ts = ImGui::CalcTextSize(hint);
+        ImGui::GetWindowDrawList()->AddText(ImVec2(wp.x + w - ts.x - 16, wp.y + 5), IM_COL32(170, 160, 210, 255), hint);
+    }
+    if (g_page < 0 || g_page >= NMOD) MenuGrid(); else MenuModule(g_page);
+    ImGui::End();
+}
+
+static void DrawHud(int i) {
+    Mod& m = S.m[i];
+    if (!m.en) return;
+    char t[48]; HudText(i, t, sizeof(t));
+    ImGuiWindowFlags fl = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
+    if (!g_menu) fl |= ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoMove;
+    // While the menu is open the boxes can be dragged; otherwise our saved position is applied every frame.
+    ImGui::SetNextWindowPos(ImVec2(m.x, m.y), (g_menu && !g_posDirty) ? ImGuiCond_FirstUseEver : ImGuiCond_Always);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, m.rounding);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, m.showBd ? m.border : 0.f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12, 8));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, V4(m.bg, m.showBg ? m.alpha : 0.f));
+    ImGui::PushStyleColor(ImGuiCol_Border, V4(m.bd));
+    ImGui::PushStyleColor(ImGuiCol_Text, V4(m.text));
+    char name[16]; snprintf(name, sizeof(name), "hud%d", i);
+    ImGui::Begin(name, nullptr, fl);
+    ImGui::SetWindowFontScale(m.scale);
+    ImGui::TextUnformatted(t);
+    if (g_menu && !g_posDirty) { ImVec2 wp = ImGui::GetWindowPos(); m.x = wp.x; m.y = wp.y; }
+    ImGui::End();
+    ImGui::PopStyleColor(3);
+    ImGui::PopStyleVar(3);
+}
+
 static HRESULT __stdcall hkPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
     static bool failed = false;
     if (!g_init && !failed) {
@@ -111,16 +473,18 @@ static HRESULT __stdcall hkPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
             g_dev->GetImmediateContext(&g_ctx);
             ImGui::CreateContext();
             ImGui::GetIO().IniFilename = nullptr;
-            ImGui::StyleColorsDark();
             ImGui_ImplDX11_Init(g_dev, g_ctx);
             MakeRtv(sc);
             g_last = Clock::now();
+            LoadSettings();
+            { DXGI_SWAP_CHAIN_DESC d0{}; sc->GetDesc(&d0); g_hwnd = d0.OutputWindow; }
+            if (g_hwnd) g_oldWndProc = (WNDPROC)SetWindowLongPtrW(g_hwnd, GWLP_WNDPROC, (LONG_PTR)KuroWndProc);
             g_init = true;
             CreateThread(nullptr, 0, PingThread, nullptr, 0, nullptr);
-            LogLine("hud: DX11 overlay ready");
+            LogLine("kuro: DX11 overlay ready");
         } else {
             failed = true;
-            LogLine("hud: swapchain is not DX11 (game may be using DX12). Overlay disabled.");
+            LogLine("kuro: swapchain is not DX11 (game may be using DX12). Overlay disabled.");
         }
     }
     if (g_init && g_rtv) {
@@ -143,18 +507,28 @@ static HRESULT __stdcall hkPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
         io.DisplaySize = ImVec2((float)d.BufferDesc.Width, (float)d.BufferDesc.Height);
         io.DeltaTime = dt > 0.0001f ? dt : 0.0001f;
 
+        bool rs = (GetAsyncKeyState(VK_RSHIFT) & 0x8000) != 0;
+        if (rs && !g_rshiftDown) { g_menu = !g_menu; if (!g_menu) SaveSettings(); }
+        g_rshiftDown = rs;
+
+        io.MouseDrawCursor = g_menu;
+        if (g_menu && g_hwnd) {
+            POINT pt; RECT rc;
+            if (GetCursorPos(&pt) && ScreenToClient(g_hwnd, &pt) && GetClientRect(g_hwnd, &rc) && rc.right > 0 && rc.bottom > 0)
+                io.AddMousePosEvent(pt.x * (float)d.BufferDesc.Width / rc.right, pt.y * (float)d.BufferDesc.Height / rc.bottom);
+            io.AddMouseButtonEvent(0, l);
+            io.AddMouseButtonEvent(1, r);
+        } else {
+            io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+            io.AddMouseButtonEvent(0, false);
+            io.AddMouseButtonEvent(1, false);
+        }
+
         ImGui_ImplDX11_NewFrame();
         ImGui::NewFrame();
-        ImGui::SetNextWindowPos(ImVec2(10, 10));
-        ImGui::SetNextWindowBgAlpha(0.45f);
-        ImGui::Begin("hud", nullptr,
-            ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoInputs |
-            ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings);
-        ImGui::Text("FPS: %d", (int)g_frames.size());
-        ImGui::Text("CPS: %d | %d", (int)g_lmb.size(), (int)g_rmb.size());
-        int p = g_ping.load();
-        if (p >= 0) ImGui::Text("Ping: %d ms", p); else ImGui::Text("Ping: --");
-        ImGui::End();
+        for (int i = 0; i < NMOD; i++) DrawHud(i);
+        g_posDirty = false;
+        if (g_menu) DrawMenu(io.DisplaySize);
         ImGui::Render();
 
         g_ctx->OMSetRenderTargets(1, &g_rtv, nullptr);
@@ -162,535 +536,6 @@ static HRESULT __stdcall hkPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
     }
     return oPresent(sc, sync, flags);
 }
-
-// ==================== Cape probe (Stage 0b: RTTI) ====================
-// Read-only diagnostics. Finds classes by name through the RTTI tables baked
-// into the exe (no per-version signatures needed), finds live instances by
-// their vtables, then logs the player map and skin fields.
-
-static char g_probePath[MAX_PATH] = {0};
-
-static void PLog(const char* fmt, ...) {
-    if (!g_probePath[0]) return;
-    FILE* f = nullptr;
-    fopen_s(&f, g_probePath, "a");
-    if (!f) return;
-    va_list ap; va_start(ap, fmt);
-    vfprintf(f, fmt, ap);
-    va_end(ap);
-    fputc('\n', f);
-    fclose(f);
-}
-
-// ---- guarded memory reads (a wrong guess must never crash the game) ----
-static bool SafeRead(const void* p, void* dst, size_t n) {
-    __try { memcpy(dst, p, n); }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
-    return true;
-}
-static bool RdU64(uintptr_t a, uint64_t& v) { return SafeRead((const void*)a, &v, 8); }
-static bool RdU32(uintptr_t a, uint32_t& v) { return SafeRead((const void*)a, &v, 4); }
-
-static uintptr_t g_base = 0;
-static size_t g_size = 0;
-static bool InModule(uintptr_t a) { return a >= g_base && a < g_base + g_size; }
-
-// Reads a MSVC std::string (32 bytes: 16 inline/ptr, size at +16, cap at +24).
-static bool ReadStr(uintptr_t a, char* out, size_t outCap) {
-    uint64_t size = 0, cap = 0;
-    if (!RdU64(a + 16, size) || !RdU64(a + 24, cap)) return false;
-    if (size == 0 || size > 256 || cap > 65536 || cap < size) return false;
-    char buf[260];
-    if (size <= 15) {
-        if (!SafeRead((const void*)a, buf, (size_t)size)) return false;
-    } else {
-        uint64_t ptr = 0;
-        if (!RdU64(a, ptr) || ptr == 0) return false;
-        if (!SafeRead((const void*)ptr, buf, (size_t)size)) return false;
-    }
-    for (uint64_t i = 0; i < size; i++) {
-        unsigned char c = (unsigned char)buf[i];
-        if (c < 32 || c > 126) return false; // printable ASCII only
-    }
-    size_t n = (size_t)size < outCap - 1 ? (size_t)size : outCap - 1;
-    memcpy(out, buf, n); out[n] = 0;
-    return true;
-}
-
-// ---- the one signature that still matches: Level::getRuntimeActorList ----
-struct Pat { const char* name; const char* pat; };
-static int ParsePat(const char* s, unsigned char* bytes, unsigned char* mask) {
-    int n = 0;
-    while (*s) {
-        while (*s == ' ') s++;
-        if (!*s) break;
-        if (*s == '?') { bytes[n] = 0; mask[n] = 0; while (*s == '?') s++; }
-        else {
-            auto hex = [](char c) -> int {
-                if (c >= '0' && c <= '9') return c - '0';
-                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-                return 0;
-            };
-            bytes[n] = (unsigned char)(hex(s[0]) * 16 + hex(s[1])); mask[n] = 1; s += 2;
-        }
-        n++;
-    }
-    return n;
-}
-static int ScanPat(const char* pat, uintptr_t* out, int maxOut) {
-    unsigned char bytes[256], mask[256];
-    int len = ParsePat(pat, bytes, mask);
-    if (len <= 0) return 0;
-    int found = 0;
-    uintptr_t addr = g_base, end = g_base + g_size;
-    while (addr < end && found < maxOut) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (!VirtualQuery((LPCVOID)addr, &mbi, sizeof(mbi))) break;
-        uintptr_t rStart = (uintptr_t)mbi.BaseAddress, rEnd = rStart + mbi.RegionSize;
-        bool ok = (mbi.State == MEM_COMMIT) &&
-            (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
-                            PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY)) &&
-            !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS));
-        if (ok) {
-            for (uintptr_t p = rStart; p + len <= rEnd && found < maxOut; p++) {
-                bool m = true;
-                for (int i = 0; i < len; i++) {
-                    if (mask[i] && ((const unsigned char*)p)[i] != bytes[i]) { m = false; break; }
-                }
-                if (m) { if (out) out[found] = p; found++; }
-            }
-        }
-        addr = rEnd > addr ? rEnd : addr + 0x1000;
-    }
-    return found;
-}
-
-// ---- SEH-wrapped call into the game ----
-struct RawVec { void* first; void* last; void* end; };
-static bool CallRTAL(void* fnAddr, void* level, RawVec* out) {
-    __try {
-        auto fn = (void(__fastcall*)(void*, RawVec*))fnAddr;
-        fn(level, out);
-    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
-    return true;
-}
-
-static void HexDump(uintptr_t a, size_t n, const char* label) {
-    PLog("  hex %s @ 0x%llX (%u bytes):", label, (unsigned long long)a, (unsigned)n);
-    char line[160];
-    for (size_t i = 0; i < n; i += 16) {
-        char* w = line;
-        w += sprintf_s(line, sizeof(line), "    +%04X ", (unsigned)i);
-        for (size_t j = 0; j < 16 && i + j < n; j++) {
-            unsigned char b = 0xEE;
-            SafeRead((const void*)(a + i + j), &b, 1);
-            w += sprintf_s(w, 8, "%02X ", b);
-        }
-        *w = 0;
-        PLog("%s", line);
-    }
-}
-
-static void LogImage(uintptr_t img, const char* label) {
-    uint32_t f = 0, w = 0, h = 0, d = 0; unsigned char usage = 0;
-    uint64_t blobPtr = 0, blobA = 0, blobSize = 0;
-    RdU32(img + 0, f); RdU32(img + 4, w); RdU32(img + 8, h); RdU32(img + 12, d);
-    SafeRead((const void*)(img + 16), &usage, 1);
-    RdU64(img + 0x18, blobPtr); RdU64(img + 0x20, blobA); RdU64(img + 0x28, blobSize);
-    bool dimsOk = w >= 1 && w <= 4096 && h >= 1 && h <= 4096;
-    PLog("  %s: format=%u w=%u h=%u depth=%u usage=%u dims%s | blob=[0x%llX, 0x%llX, 0x%llX]",
-        label, f, w, h, d, usage, dimsOk ? " OK" : " ?",
-        (unsigned long long)blobPtr, (unsigned long long)blobA, (unsigned long long)blobSize);
-}
-
-// ---- PE sections ----
-struct Section { uintptr_t start; size_t size; };
-static Section FindSection(const char* want) {
-    Section s{0, 0};
-    auto* dos = (IMAGE_DOS_HEADER*)g_base;
-    if (!g_base || dos->e_magic != IMAGE_DOS_SIGNATURE) return s;
-    auto* nt = (IMAGE_NT_HEADERS*)(g_base + dos->e_lfanew);
-    auto* sec = IMAGE_FIRST_SECTION(nt);
-    for (int i = 0; i < nt->FileHeader.NumberOfSections; i++) {
-        char nm[9]; memcpy(nm, sec[i].Name, 8); nm[8] = 0;
-        if (_stricmp(nm, want) == 0) { s.start = g_base + sec[i].VirtualAddress; s.size = sec[i].Misc.VirtualSize; return s; }
-    }
-    return s;
-}
-
-// ---- RTTI walk: class name -> vtables ----
-struct VtInfo { uintptr_t vt; int32_t offset; char cls[96]; };
-static VtInfo g_vts[512];
-static int g_nVt = 0;
-static int g_totalClasses = 0;
-
-static bool NameInteresting(const char* nm) {
-    return strstr(nm, "LocalPlayer") || strstr(nm, "ClientInstance") ||
-           strstr(nm, "Level") || strstr(nm, "Skin") ||
-           strstr(nm, "Player") || strstr(nm, "Packet");
-}
-
-static void ScanRTTI() {
-    Section rd = FindSection(".rdata");
-    if (!rd.start) { PLog("FAIL: no .rdata section"); return; }
-    PLog("sections: .rdata [0x%llX .. 0x%llX) size 0x%llX",
-        (unsigned long long)rd.start, (unsigned long long)(rd.start + rd.size), (unsigned long long)rd.size);
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQuery((LPCVOID)rd.start, &mbi, sizeof(mbi)))
-        PLog("  .rdata state=0x%lX protect=0x%lX regionSize=0x%llX", mbi.State, mbi.Protect, (unsigned long long)mbi.RegionSize);
-    uintptr_t rStart = rd.start, rEnd = rd.start + rd.size;
-    g_totalClasses = 0; g_nVt = 0;
-    uintptr_t nextReport = rStart + 0x800000;
-    for (uintptr_t p = rStart + 8; p + 8 <= rEnd; p += 8) {
-        if (p >= nextReport) {
-            PLog("  rtti scan progress: rva 0x%llX (%d classes, %d kept so far)",
-                (unsigned long long)(p - g_base), g_totalClasses, g_nVt);
-            nextReport += 0x800000;
-        }
-        uint64_t col = *(uint64_t*)(p - 8);
-        if (col < rStart || col + 24 > rEnd) continue;
-        if (*(uint32_t*)col != 1) continue;                       // COL signature (x64)
-        if (*(uint32_t*)(col + 20) != (uint32_t)(col - g_base)) continue; // pSelf sanity
-        uint32_t tdRva = *(uint32_t*)(col + 12);
-        uintptr_t td = g_base + tdRva;
-        if (td < rStart || td + 24 > rEnd) continue;
-        uint64_t tdvt = *(uint64_t*)td;                            // type_info vtable
-        if (!InModule(tdvt)) continue;
-        const char* nm = (const char*)(td + 16);
-        if ((uintptr_t)nm + 4 >= rEnd) continue;
-        if (nm[0] != '.' || nm[1] != '?' || nm[2] != 'A') continue;
-        int len = 0;
-        while (len < 120 && (uintptr_t)nm + len < rEnd && nm[len]) {
-            if (nm[len] < 32 || nm[len] > 126) break;
-            len++;
-        }
-        if (len < 6) continue;
-        g_totalClasses++;
-        // copy into a bounded, NUL-terminated local buffer BEFORE any CRT call:
-        // decorated template names can be long, and *_s functions terminate the
-        // process on overrun instead of truncating - that was the stage 3 crash.
-        char clsBuf[100];
-        int clen = len > 94 ? 94 : len;
-        memcpy(clsBuf, nm, clen); clsBuf[clen] = 0;
-        if (!NameInteresting(clsBuf) || g_nVt >= 512) continue;
-        VtInfo& v = g_vts[g_nVt++];
-        v.vt = p;
-        v.offset = *(int32_t*)(col + 8);
-        memcpy(v.cls, clsBuf, clen + 1);
-        PLog("  class %-52s vt rva 0x%llX subobj off %d", v.cls,
-            (unsigned long long)(p - g_base), v.offset);
-    }
-    PLog("RTTI: %d polymorphic classes found, %d interesting vtables kept", g_totalClasses, g_nVt);
-}
-
-// ---- instance scan: find live objects by vtable ----
-struct Inst { int vtIdx; uintptr_t holder; uintptr_t obj; uintptr_t base; };
-static Inst g_inst[1024];
-static int g_nInst = 0;
-
-static bool HasClass(int vtIdx, const char* sub) { return strstr(g_vts[vtIdx].cls, sub) != nullptr; }
-static int CountClass(const char* sub) {
-    int n = 0;
-    for (int i = 0; i < g_nInst; i++) if (HasClass(g_inst[i].vtIdx, sub)) n++;
-    return n;
-}
-
-// The caller guarantees [start, start+size) is committed and readable, so the
-// slot read is direct; only the candidate object deref is guarded.
-static void ScanRangeForInstances(uintptr_t start, size_t size) {
-    for (uintptr_t p = start; p + 8 <= start + size && g_nInst < 1024; p += 8) {
-        uint64_t val = *(uint64_t*)p;
-        if (val < 0x10000 || val > 0x00007FFFFFFFFFFF || (val & 7)) continue;
-        if (InModule((uintptr_t)val)) continue; // game objects live on the heap
-        uint64_t vt = 0;
-        if (!SafeRead((const void*)val, &vt, 8) || !vt) continue;
-        for (int i = 0; i < g_nVt; i++) {
-            if (g_vts[i].vt == (uintptr_t)vt) {
-                bool dup = false;
-                for (int j = 0; j < g_nInst; j++) if (g_inst[j].obj == (uintptr_t)val) { dup = true; break; }
-                if (!dup) {
-                    Inst& in = g_inst[g_nInst++];
-                    in.vtIdx = i; in.holder = p; in.obj = (uintptr_t)val;
-                    in.base = (uintptr_t)val - g_vts[i].offset;
-                }
-                break;
-            }
-        }
-    }
-}
-
-static void FindInstances() {
-    g_nInst = 0;
-    Section data = FindSection(".data");
-    Section bss = FindSection(".bss");
-    PLog("sections: .data [0x%llX size 0x%llX] .bss [0x%llX size 0x%llX]",
-        (unsigned long long)data.start, (unsigned long long)data.size,
-        (unsigned long long)bss.start, (unsigned long long)bss.size);
-    if (data.start) ScanRangeForInstances(data.start, data.size);
-    if (bss.start) ScanRangeForInstances(bss.start, bss.size);
-    PLog("instance scan (.data/.bss): %d candidates", g_nInst);
-    if (CountClass("LocalPlayer") > 0 && CountClass("Level") > 0) return;
-    // fallback: scan every committed private read/write region (heap etc.)
-    PLog("some classes missing in static memory; scanning heap regions (slower)...");
-    uintptr_t addr = 0x10000;
-    while (addr < 0x00007FFFFFFFFFFF && g_nInst < 1024) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (!VirtualQuery((LPCVOID)addr, &mbi, sizeof(mbi))) break;
-        uintptr_t rEnd = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
-        if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE &&
-            (mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY)) &&
-            !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
-            ScanRangeForInstances((uintptr_t)mbi.BaseAddress, mbi.RegionSize);
-        }
-        addr = rEnd > addr ? rEnd : addr + 0x10000;
-        if (CountClass("LocalPlayer") > 0 && CountClass("Level") > 0) break;
-    }
-    PLog("instance scan total: %d candidates", g_nInst);
-}
-
-// ---- player map + skin dump (needs confirmed Level) ----
-static const uintptr_t kMapOffs[] = {0x4E0, 0x4E8, 0x4F8, 0x960, 0xB68, 0xB98, 0xBF0, 0xBF8,
-                                     0xC08, 0x1BC8, 0x1C88, 0x1E98, 0x1EA8, 0x25F0, 0x2608};
-
-static int g_stage = 0;
-
-static void DumpSkinChain(uintptr_t level, uintptr_t lp) {
-    // is Level reachable from a LocalPlayer field? (useful for later stages)
-    for (uintptr_t off = 0x80; off <= 0x600; off += 8) {
-        uint64_t p = 0;
-        if (RdU64(lp + off, p) && p == level) { PLog("note: Level also reachable at lp+0x%03X", (unsigned)off); break; }
-    }
-    // dump LocalPlayer pointer fields for offline analysis
-    PLog("LocalPlayer object fields (pointers to vtable-backed objects):");
-    for (uintptr_t off = 0x80; off <= 0x600; off += 8) {
-        uint64_t p = 0, vt = 0;
-        if (RdU64(lp + off, p) && p && RdU64(p, vt) && InModule(vt))
-            PLog("  lp+0x%03X -> 0x%llX (vtbl rva 0x%llX)", (unsigned)off,
-                (unsigned long long)p, (unsigned long long)(vt - g_base));
-    }
-
-    auto mapLooksValid = [&](uint64_t mp, uint64_t& outSize, uint64_t& outFirst) -> bool {
-        uint64_t head = 0, size = 0;
-        if (!RdU64(mp, head) || !RdU64(mp + 8, size)) return false;
-        if (size < 1 || size > 512 || !head) return false;
-        uint64_t first = 0;
-        if (!RdU64(head, first)) return false;
-        if (!first || first == head) return false;
-        uint64_t dummy = 0;
-        if (!RdU64(first, dummy)) return false;
-        outSize = size; outFirst = first;
-        return true;
-    };
-    uintptr_t mapOff = 0; uint64_t mapPtr = 0, mapSize = 0, mapFirst = 0;
-    auto tryMapOff = [&](uintptr_t off, bool historical) -> bool {
-        uint64_t mp = 0;
-        if (!RdU64(level + off, mp) || !mp) return false;
-        uint64_t sz = 0, first = 0;
-        if (!mapLooksValid(mp, sz, first)) return false;
-        char name[64]; bool nameOk = ReadStr(first + 56, name, sizeof(name));
-        PLog("  map cand lvl+0x%04X%s: size=%llu first node name %s%s%s",
-            (unsigned)off, historical ? " (known offset)" : "",
-            (unsigned long long)sz, nameOk ? "\"" : "", nameOk ? name : "?", nameOk ? "\"" : "");
-        if (nameOk && !mapOff) { mapOff = off; mapPtr = mp; mapSize = sz; mapFirst = first; }
-        return nameOk;
-    };
-    PLog("player map scan:");
-    for (uintptr_t o : kMapOffs) tryMapOff(o, true);
-    for (uintptr_t off = 0x380; off <= 0x2800 && !mapOff; off += 8) {
-        bool known = false;
-        for (uintptr_t o : kMapOffs) if (o == off) known = true;
-        if (!known) tryMapOff(off, false);
-    }
-    PLog("player map: %s (lvl+0x%04X, %llu entries)", mapOff ? "FOUND" : "not found",
-        (unsigned)mapOff, (unsigned long long)mapSize);
-    if (!mapOff) { PLog("PROBE DONE (stopped: no player map)"); return; }
-
-    uint64_t node = mapFirst;
-    for (int e = 0; e < 4 && node; e++) {
-        uint64_t id = 0; RdU64(node + 32, id);
-        unsigned char uuid[16]; SafeRead((const void*)(node + 40), uuid, 16);
-        char name[64] = "?", xuid[64] = "?";
-        bool nameOk = ReadStr(node + 56, name, sizeof(name));
-        ReadStr(node + 88, xuid, sizeof(xuid));
-        PLog("entry %d: id=%llu name=%s xuid=%s uuid=%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
-            e, (unsigned long long)id, nameOk ? name : "?", xuid,
-            uuid[3], uuid[2], uuid[1], uuid[0], uuid[5], uuid[4], uuid[7], uuid[6],
-            uuid[8], uuid[9], uuid[10], uuid[11], uuid[12], uuid[13], uuid[14], uuid[15]);
-        HexDump(node + 32, 0x140, "entry raw");
-        uintptr_t skinA = node + 32 + 0x80;
-        char sid[80];
-        PLog("  interp A (PlayerSkin at entry+0x80):");
-        if (ReadStr(skinA + 0x00, sid, sizeof(sid))) PLog("    mId = %s", sid); else PLog("    mId unreadable");
-        if (ReadStr(skinA + 0x40, sid, sizeof(sid))) PLog("    mFullId = %s", sid);
-        LogImage(skinA + 0xA0, "A mSkinImage @+0xA0");
-        LogImage(skinA + 0xD0, "A mCapeImage @+0xD0");
-        if (ReadStr(skinA + 0x178, sid, sizeof(sid))) PLog("    A mCapeId @+0x178 = %s", sid);
-        else PLog("    A mCapeId empty/unreadable");
-        uint64_t impl = 0;
-        if (RdU64(skinA, impl) && impl) {
-            uint64_t t = 0;
-            if (RdU64(impl, t)) {
-                PLog("  interp B (wrapper: impl=0x%llX):", (unsigned long long)impl);
-                HexDump(impl, 0x40, "impl header");
-                for (uintptr_t base2 : {(uintptr_t)0, (uintptr_t)8, (uintptr_t)0x10}) {
-                    if (ReadStr(impl + base2, sid, sizeof(sid)))
-                        PLog("    impl+0x%X looks like mId: %s", (unsigned)base2, sid);
-                }
-                for (uintptr_t base2 : {(uintptr_t)0, (uintptr_t)8, (uintptr_t)0x10}) {
-                    char lbl[64];
-                    sprintf_s(lbl, "B skin@impl+0x%X mSkinImage", (unsigned)base2);
-                    LogImage(impl + base2 + 0xA0, lbl);
-                    sprintf_s(lbl, "B skin@impl+0x%X mCapeImage", (unsigned)base2);
-                    LogImage(impl + base2 + 0xD0, lbl);
-                }
-            }
-        }
-        uint64_t next = 0;
-        if (!RdU64(node, next) || !next || next == node) break;
-        uint64_t head = 0; RdU64(mapPtr, head);
-        if (next == head) break;
-        node = next;
-    }
-}
-
-// Inner body: may use C++ objects freely. The SEH guard lives in ProbeRun()
-// because MSVC forbids __try in a function whose locals need unwinding.
-static void ProbeRunInner() {
-    int& stage = g_stage;
-    stage = 1;
-    char exePath[MAX_PATH];
-    GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-    DWORD vsz = GetFileVersionInfoSizeA(exePath, nullptr);
-    PLog("exe: %s", exePath);
-    if (vsz > 0) {
-        std::vector<unsigned char> vd(vsz);
-        if (GetFileVersionInfoA(exePath, 0, vsz, vd.data())) {
-            VS_FIXEDFILEINFO* fi = nullptr; UINT fl = 0;
-            if (VerQueryValueA(vd.data(), "\\", (LPVOID*)&fi, &fl) && fi)
-                PLog("file version: %u.%u.%u.%u",
-                    HIWORD(fi->dwFileVersionMS), LOWORD(fi->dwFileVersionMS),
-                    HIWORD(fi->dwFileVersionLS), LOWORD(fi->dwFileVersionLS));
-        }
-    }
-    PLog("module base: 0x%llX size: 0x%llX", (unsigned long long)g_base, (unsigned long long)g_size);
-
-    stage = 2;
-    // the one signature that matched on 26.60
-    uintptr_t hits[8];
-    int nRtal = ScanPat("40 53 48 83 EC 30 48 81 C1 10", hits, 8);
-    uintptr_t rtal = (nRtal == 1) ? hits[0] : 0;
-    PLog("sig RTAL#5 matches=%d%s", nRtal, rtal ? "  (unique)" : "");
-
-    stage = 3;
-    PLog("scanning RTTI tables...");
-    ScanRTTI();
-    if (g_totalClasses == 0) {
-        PLog("RTTI_EMPTY: no RTTI classes decoded. Next step would be a targeted memory dump round.");
-        PLog("PROBE DONE (stopped: no RTTI)");
-        return;
-    }
-
-    stage = 4;
-    // instance scan, retried until the player is inside a world
-    uintptr_t lp = 0;
-    int lpVtIdx = -1;
-    for (int t = 0; t < 30; t++) { // up to ~150 s
-        FindInstances();
-        for (int i = 0; i < g_nInst; i++) {
-            if (HasClass(g_inst[i].vtIdx, "LocalPlayer") && g_vts[g_inst[i].vtIdx].offset == 0) {
-                lp = g_inst[i].obj; lpVtIdx = g_inst[i].vtIdx; break;
-            }
-        }
-        if (lp) break;
-        PLog("waiting for local player (join a world)... %ds", t * 5);
-        Sleep(5000);
-    }
-    PLog("LocalPlayer: %s (0x%llX, class %s)", lp ? "found" : "NOT found",
-        (unsigned long long)lp, lpVtIdx >= 0 ? g_vts[lpVtIdx].cls : "?");
-    for (int i = 0; i < g_nInst; i++)
-        if (HasClass(g_inst[i].vtIdx, "ClientInstance"))
-            PLog("ClientInstance candidate: 0x%llX (held at rva 0x%llX, class %s, off %d)",
-                (unsigned long long)g_inst[i].base, (unsigned long long)(g_inst[i].holder - g_base),
-                g_vts[g_inst[i].vtIdx].cls, g_vts[g_inst[i].vtIdx].offset);
-    if (!lp) { PLog("PROBE DONE (stopped: no LocalPlayer instance)"); return; }
-
-    stage = 5;
-    // validate Level candidates with the unique RTAL sig
-    uintptr_t level = 0; int levelVtIdx = -1;
-    if (rtal) {
-        for (int i = 0; i < g_nInst && !level; i++) {
-            if (!HasClass(g_inst[i].vtIdx, "Level")) continue;
-            RawVec v{};
-            bool ok = CallRTAL((void*)rtal, (void*)g_inst[i].base, &v);
-            if (!ok || !v.first || !v.last) { PLog("  level cand 0x%llX (%s): call failed", (unsigned long long)g_inst[i].base, g_vts[g_inst[i].vtIdx].cls); continue; }
-            uint64_t cnt = ((uintptr_t)v.last - (uintptr_t)v.first) / 8;
-            if (cnt == 0 || cnt > 20000) { PLog("  level cand 0x%llX (%s): implausible count %llu", (unsigned long long)g_inst[i].base, g_vts[g_inst[i].vtIdx].cls, (unsigned long long)cnt); continue; }
-            bool hasLP = false;
-            for (uint64_t k = 0; k < cnt && k < 512; k++) {
-                uint64_t e = 0;
-                if (RdU64((uintptr_t)v.first + k * 8, e) && e == lp) { hasLP = true; break; }
-            }
-            PLog("  level cand 0x%llX (%s): actors=%llu contains LocalPlayer=%s",
-                (unsigned long long)g_inst[i].base, g_vts[g_inst[i].vtIdx].cls,
-                (unsigned long long)cnt, hasLP ? "YES" : "no");
-            if (hasLP) { level = g_inst[i].base; levelVtIdx = g_inst[i].vtIdx; }
-        }
-    } else PLog("note: RTAL#5 not unique this run; Level cannot be call-verified");
-    PLog("Level: %s (0x%llX%s)", level ? "CONFIRMED" : "not confirmed",
-        (unsigned long long)level, levelVtIdx >= 0 ? g_vts[levelVtIdx].cls : "");
-    if (!level) { PLog("PROBE DONE (stopped: no Level)"); return; }
-
-    stage = 6;
-    DumpSkinChain(level, lp);
-
-    stage = 7;
-    PLog("SUMMARY: rtti_classes=%d lp=%s level=%s map_done=yes",
-        g_totalClasses, lp ? "ok" : "no", level ? "confirmed" : "no");
-    PLog("PROBE DONE");
-}
-
-static void ProbeRun() {
-    g_stage = 0;
-    __try {
-        ProbeRunInner();
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        PLog("PROBE CRASHED at stage %d (game is fine; the probe thread caught it)", g_stage);
-        PLog("PROBE DONE (crashed)");
-    }
-}
-
-static DWORD WINAPI ProbeThread(LPVOID) {
-    Sleep(3000); // let the game finish its own startup
-    g_base = (uintptr_t)GetModuleHandleA(nullptr);
-    if (g_base) {
-        auto* dos = (IMAGE_DOS_HEADER*)g_base;
-        if (dos->e_magic == IMAGE_DOS_SIGNATURE) {
-            auto* nt = (IMAGE_NT_HEADERS*)(g_base + dos->e_lfanew);
-            g_size = nt->OptionalHeader.SizeOfImage;
-        }
-    }
-    char dir[MAX_PATH];
-    DWORD n = GetEnvironmentVariableA("USERPROFILE", dir, MAX_PATH);
-    bool picked = false;
-    if (n > 0 && n < MAX_PATH) {
-        strcpy_s(g_probePath, dir); strcat_s(g_probePath, "\\Desktop\\cape_probe.txt");
-        FILE* t = nullptr; fopen_s(&t, g_probePath, "w");
-        if (t) { picked = true; fclose(t); }
-        if (!picked) { strcpy_s(g_probePath, dir); strcat_s(g_probePath, "\\cape_probe.txt"); }
-    }
-    if (!g_probePath[0]) {
-        GetTempPathA(MAX_PATH, g_probePath);
-        strcat_s(g_probePath, "cape_probe.txt");
-    }
-    FILE* t = nullptr; fopen_s(&t, g_probePath, "w");
-    if (t) fclose(t);
-    PLog("=== cape probe stage 0b (RTTI) ===");
-    ProbeRun();
-    return 0;
-}
-
-// ================== end of cape probe ==================
 
 static DWORD WINAPI Init(LPVOID) {
     // Dummy window + swapchain just to read the Present address from the vtable.
@@ -712,28 +557,24 @@ static DWORD WINAPI Init(LPVOID) {
     IDXGISwapChain* sc = nullptr; ID3D11Device* dev = nullptr; ID3D11DeviceContext* ctx = nullptr;
     HRESULT hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
         D3D11_SDK_VERSION, &sd, &sc, &dev, nullptr, &ctx);
-    if (FAILED(hr)) { LogLine("hud: dummy swapchain failed"); return 0; }
+    if (FAILED(hr)) { LogLine("kuro: dummy swapchain failed"); return 0; }
     void** vt = *(void***)sc;
     void* present = vt[8];
     sc->Release(); dev->Release(); ctx->Release();
     DestroyWindow(hwnd);
     UnregisterClassA("hud_dummy", wc.hInstance);
 
-    MH_STATUS mhst = MH_Initialize();
-    if (mhst != MH_OK && mhst != MH_ERROR_ALREADY_INITIALIZED) { LogLine("hud: MH_Initialize failed"); return 0; }
+    if (MH_Initialize() != MH_OK) { LogLine("kuro: MH_Initialize failed"); return 0; }
     if (MH_CreateHook(present, (void*)hkPresent, (void**)&oPresent) != MH_OK ||
-        MH_EnableHook(present) != MH_OK) { LogLine("hud: hook failed"); return 0; }
-    LogLine("hud: Present hooked");
+        MH_EnableHook(present) != MH_OK) { LogLine("kuro: hook failed"); return 0; }
+    LogLine("kuro: Present hooked");
     return 0;
 }
 
 BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
-        g_self = h;
         DisableThreadLibraryCalls(h);
-        MH_Initialize(); // single-threaded here, so the worker threads never race it
         CreateThread(nullptr, 0, Init, nullptr, 0, nullptr);
-        CreateThread(nullptr, 0, ProbeThread, nullptr, 0, nullptr);
     }
     return TRUE;
 }
